@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -127,6 +128,13 @@ def test_playback_info_and_stream(
     assert sources[0]["SupportsDirectPlay"] is True
     assert sources[0]["SupportsDirectStream"] is True
     assert sources[0]["SupportsTranscoding"] is False
+    assert sources[0]["SupportsProbing"] is False
+    assert sources[0]["IsInfiniteStream"] is False
+    assert sources[0]["RequiresOpening"] is False
+    assert sources[0]["RequiresClosing"] is False
+    duration_seconds = sources[0]["RunTimeTicks"] // 10_000_000
+    assert duration_seconds > 0
+    assert sources[0]["Bitrate"] == max(1, (sources[0]["Size"] * 8) // duration_seconds)
     assert token in sources[0]["DirectStreamUrl"]
     assert f"MediaSourceId={sources[0]['Id']}" in sources[0]["DirectStreamUrl"]
 
@@ -1137,3 +1145,204 @@ def test_empty_lists_and_unknown_emby_paths_are_json(
         response = client.get(path, headers=token_headers(token))
         assert response.status_code == 404
         assert response.headers["content-type"].startswith("application/json")
+
+
+def test_user_policy_disables_transcoding(client: TestClient, catalog: dict[str, int]) -> None:
+    body = emby_login(client)
+    token = body["AccessToken"]
+    uid = body["User"]["Id"]
+
+    for policy in (
+        body["User"]["Policy"],
+        emby_get(client, token, "/Users/Me")["Policy"],
+        emby_get(client, token, f"/Users/{uid}")["Policy"],
+    ):
+        assert policy["EnableMediaPlayback"] is True
+        assert policy["EnableAudioPlaybackTranscoding"] is False
+        assert policy["EnableVideoPlaybackTranscoding"] is False
+        assert policy["EnablePlaybackRemuxing"] is False
+        assert policy["EnableSyncTranscoding"] is False
+
+
+def test_media_source_dto_bitrate_and_direct_stream_flags() -> None:
+    from app.emby.dto import media_source_dto
+    from app.library.emby import EmbyEntry
+    from app.playback.emby import EmbyVersionSource
+
+    entry = EmbyEntry(
+        type="Movie",
+        id=10,
+        media_item_id=10,
+        library_id=1,
+        title="测试电影",
+        sort_name="测试电影",
+        original_title=None,
+        overview=None,
+        year=2026,
+        rating=None,
+        runtime=45,
+        added_at=None,
+        release_date=None,
+        genres="[]",
+        content_rating=None,
+        poster_hash=None,
+        backdrop_hash=None,
+        thumb_hash=None,
+        logo_hash=None,
+        profile_hash=None,
+        series_name=None,
+        season_name=None,
+        series_id=None,
+        season_id=None,
+        season_number=None,
+        episode_number=None,
+        index_number=None,
+        playable_id=100,
+        watched=False,
+        favorite=False,
+        position=None,
+        duration=None,
+        last_played_at=None,
+        play_count=0,
+        unplayed_count=0,
+        child_count=0,
+        birthday=None,
+        deathday=None,
+        place_of_birth=None,
+    )
+
+    normal = media_source_dto(
+        EmbyVersionSource(
+            version_id=20,
+            label="1080p",
+            rel_path="Movie/Movie.mkv",
+            size=1_000_000,
+            media=None,
+            runtime=100,
+            subtitles=[],
+        ),
+        entry,
+        api_key="secret-token",
+        is_default=True,
+    )
+    assert normal["Bitrate"] == 80_000
+    assert normal["SupportsDirectPlay"] is True
+    assert normal["SupportsDirectStream"] is True
+    assert normal["SupportsTranscoding"] is False
+    assert normal["SupportsProbing"] is False
+    assert normal["IsInfiniteStream"] is False
+    assert normal["RequiresOpening"] is False
+    assert normal["RequiresClosing"] is False
+    assert "/Videos/102/stream?" in normal["DirectStreamUrl"]
+
+    tiny = media_source_dto(
+        EmbyVersionSource(
+            version_id=21,
+            label="Tiny",
+            rel_path="Movie/Tiny.mkv",
+            size=10,
+            media=None,
+            runtime=1000,
+            subtitles=[],
+        ),
+        entry,
+        api_key="secret-token",
+        is_default=False,
+    )
+    assert tiny["Bitrate"] == 1
+
+    for size, runtime in ((None, 100), (0, 100), (1_000_000, None), (1_000_000, 0)):
+        omitted = media_source_dto(
+            EmbyVersionSource(
+                version_id=22,
+                label="Unknown",
+                rel_path="Movie/Unknown.mkv",
+                size=size,
+                media=None,
+                runtime=runtime,
+                subtitles=[],
+            ),
+            entry,
+            api_key="secret-token",
+            is_default=False,
+        )
+        assert "Bitrate" not in omitted
+        assert None not in omitted.values()
+
+
+def test_playback_info_logs_request_summary_without_token(
+    client: TestClient,
+    catalog: dict[str, int],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    token = emby_login(client)["AccessToken"]
+    item_id = enc(find(client, "流浪地球")["id"], 2)
+
+    with caplog.at_level(logging.INFO, logger="app.emby.routes"):
+        caplog.clear()
+        post_json = client.post(
+            f"/Items/{item_id}/PlaybackInfo",
+            params={
+                "IsPlayback": "true",
+                "MaxStreamingBitrate": "50000000",
+                "api_key": token,
+            },
+            json={
+                "EnableDirectPlay": True,
+                "EnableDirectStream": True,
+                "EnableTranscoding": False,
+                "AutoOpenLiveStream": False,
+                "MediaSourceId": "ms-1\nforged=1",
+                "DeviceProfile": {"Name": "FilmlyProfile", "SecretTokenLike": token},
+            },
+            headers={"User-Agent": "Filmly/2.15.13"},
+        )
+        assert post_json.status_code == 200, post_json.text
+        messages = [r.message for r in caplog.records if "emby playback_info" in r.message]
+        assert len(messages) == 1
+        summary = messages[0]
+        assert f"item={item_id}" in summary
+        assert "ua=Filmly/2.15.13" in summary
+        assert "is_playback=true" in summary
+        assert "max_bitrate=50000000" in summary
+        assert "direct_play=True" in summary
+        assert "direct_stream=True" in summary
+        assert "transcoding=False" in summary
+        assert "auto_open=False" in summary
+        assert "media_source_id=ms-1 forged=1" in summary
+        assert "\n" not in summary
+        assert "has_profile=True" in summary
+        assert "FilmlyProfile" not in summary
+        assert token not in summary
+
+        caplog.clear()
+        post_invalid = client.post(
+            f"/Items/{item_id}/PlaybackInfo",
+            content=b"not-json",
+            headers={
+                **token_headers(token),
+                "User-Agent": "Filmly/" + "x" * 150,
+            },
+        )
+        assert post_invalid.status_code == 200, post_invalid.text
+        invalid_messages = [r.message for r in caplog.records if "emby playback_info" in r.message]
+        assert len(invalid_messages) == 1
+        invalid_summary = invalid_messages[0]
+        assert f"ua=Filmly/{'x' * 113} " in invalid_summary
+        assert "has_profile=False" in invalid_summary
+        assert token not in invalid_summary
+
+        caplog.clear()
+        get_resp = client.get(
+            f"/Items/{item_id}/PlaybackInfo",
+            params={"IsPlayback": "true", "MaxStreamingBitrate": "40000000"},
+            headers=token_headers(token),
+        )
+        assert get_resp.status_code == 200, get_resp.text
+        get_messages = [r.message for r in caplog.records if "emby playback_info" in r.message]
+        assert len(get_messages) == 1
+        get_summary = get_messages[0]
+        assert "is_playback=true" in get_summary
+        assert "max_bitrate=40000000" in get_summary
+        assert "has_profile=False" in get_summary
+        assert token not in get_summary

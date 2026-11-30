@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, field_validator
 from starlette.responses import FileResponse, PlainTextResponse, RedirectResponse
 
@@ -43,6 +45,7 @@ from app.emby.ids import (
     VERSION,
     decode,
     encode,
+    type_bit_for,
 )
 from app.errors import AppError, NotFound
 from app.library.browse import BrowseQueries
@@ -121,6 +124,10 @@ def _user_dto(user: User, server_id: str, *, can_download: bool) -> dict[str, An
             "EnableRemoteControlOfOtherUsers": False,
             "EnableSharedDeviceControl": False,
             "EnableContentDownloading": can_download,
+            "EnableMediaPlayback": True,
+            "EnableAudioPlaybackTranscoding": False,
+            "EnableVideoPlaybackTranscoding": False,
+            "EnablePlaybackRemuxing": False,
             "EnableSyncTranscoding": False,
             "EnableAllChannels": False,
             "EnableAllDevices": False,
@@ -1073,6 +1080,68 @@ def _media_sources(
     ]
 
 
+async def _playback_info_payload(request: Request) -> dict[str, Any]:
+    """尽量读出 PlaybackInfo 请求体做日志和参数回退；非 JSON 或空体不拦播放。"""
+    if request.method != "POST":
+        return {}
+    raw = await request.body()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(key): value for key, value in parsed.items()}
+
+
+def _playback_param(request: Request, payload: Mapping[str, Any], name: str) -> Any:
+    target = name.lower()
+    for key, value in payload.items():
+        if key.lower() == target and value is not None:
+            return value
+    for key, value in request.query_params.items():
+        if key.lower() == target and value != "":
+            return value
+    return None
+
+
+def _safe_log_text(value: Any, limit: int = 120) -> Any:
+    if not isinstance(value, str):
+        return value
+    return value.replace("\r", " ").replace("\n", " ")[:limit]
+
+
+def _log_playback_info(
+    request: Request,
+    session: EmbySession,
+    entry: EmbyEntry,
+    sources: list[dict[str, Any]],
+    payload: Mapping[str, Any],
+) -> None:
+    """记下客户端 PlaybackInfo 的请求摘要；不包含任何认证令牌或 Profile 全文。"""
+    logger.info(
+        "emby playback_info user=%s client=%s ua=%s item=%s playable=%s sources=%s "
+        "is_playback=%s max_bitrate=%s direct_play=%s direct_stream=%s transcoding=%s "
+        "auto_open=%s media_source_id=%s has_profile=%s",
+        session.user.id,
+        _safe_log_text(session.client_name),
+        _safe_log_text(request.headers.get("user-agent") or None),
+        encode(entry.id, type_bit_for(entry.type)),
+        entry.playable_id,
+        len(sources),
+        _safe_log_text(_playback_param(request, payload, "IsPlayback")),
+        _safe_log_text(_playback_param(request, payload, "MaxStreamingBitrate")),
+        _safe_log_text(_playback_param(request, payload, "EnableDirectPlay")),
+        _safe_log_text(_playback_param(request, payload, "EnableDirectStream")),
+        _safe_log_text(_playback_param(request, payload, "EnableTranscoding")),
+        _safe_log_text(_playback_param(request, payload, "AutoOpenLiveStream")),
+        _safe_log_text(_playback_param(request, payload, "MediaSourceId") or None),
+        bool(_playback_param(request, payload, "DeviceProfile")),
+    )
+
+
 @router.api_route("/emby/items/{item_id}/playbackinfo", methods=["GET", "POST"])
 def playback_info(
     item_id: str,
@@ -1080,6 +1149,7 @@ def playback_info(
     session: EmbyUser,
     db: ReadDb,
     playback: Playback,
+    payload: Annotated[dict[str, Any], Depends(_playback_info_payload)],
 ) -> dict[str, Any]:
     entry = _entry_by_value(db, session.user, item_id)
     if entry.type not in ("Movie", "Episode") or entry.playable_id is None:
@@ -1089,6 +1159,7 @@ def playback_info(
     grants = playback_grants(request)
     for source in sources:
         grants.remember(decode(source["Id"], expected=VERSION)[0], token)
+    _log_playback_info(request, session, entry, sources, payload)
     return {"MediaSources": sources, "PlaySessionId": uuid.uuid4().hex}
 
 

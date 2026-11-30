@@ -166,11 +166,18 @@ def media_source_dto(
         "Protocol": "File",
         "Container": source.container,
         "Size": source.size,
+        "Bitrate": _bitrate(source.size, source.duration),
         "RunTimeTicks": ticks(source.duration),
         "SupportsDirectPlay": True,
+        # 网易爆米花等客户端要求开启 DirectStream 才会读取 DirectStreamUrl；
+        # 禁止服务端重封装/转码已由 User.Policy 与 SupportsTranscoding=False 显式声明
         "SupportsDirectStream": True,
         "SupportsTranscoding": False,
+        "SupportsProbing": False,
         "IsRemote": True,
+        "IsInfiniteStream": False,
+        "RequiresOpening": False,
+        "RequiresClosing": False,
         "DefaultAudioStreamIndex": audio_index,
         "DefaultSubtitleStreamIndex": subtitle_index,
         "MediaStreams": [_without_nulls(stream) for stream in streams],
@@ -181,6 +188,12 @@ def media_source_dto(
         "IsDefault": is_default,
     }
     return _without_nulls(dto)
+
+
+def _bitrate(size: int | None, duration: int | None) -> int | None:
+    if size is None or duration is None or size <= 0 or duration <= 0:
+        return None
+    return max(1, (size * 8) // duration)
 
 
 def _streams(media: MediaInfo | None) -> tuple[list[dict[str, Any]], int | None, int | None]:
