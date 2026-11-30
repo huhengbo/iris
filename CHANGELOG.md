@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-11-30
+
+### 🐛 修复
+
+- Emby 兼容接口：用户策略补齐 `EnableMediaPlayback`、`EnableAudioPlaybackTranscoding`、`EnableVideoPlaybackTranscoding` 与 `EnablePlaybackRemuxing` 字段，显式禁用服务端转码与重封装，减少网易爆米花等客户端误回退到 HLS 转码（`main.m3u8`）的情况；`MediaSource` 补齐估算码率 `Bitrate` 与 `SupportsProbing` / `IsInfiniteStream` / `RequiresOpening` / `RequiresClosing` 直连元字段；`PlaybackInfo` 增加脱敏请求摘要日志（记录客户端参数与 UA，不含令牌）便于排查播放链路。
+
 ## [0.8.0] - 2026-11-25
 
 ### ✨ 新功能

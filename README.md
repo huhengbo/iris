@@ -102,7 +102,7 @@ curl -fsSL https://raw.githubusercontent.com/huhengbo/iris/main/scripts/install.
 
 | 场景 | 标签 |
 |---|---|
-| 正式版本 | `0.8.0` |
+| 正式版本 | `0.8.1` |
 | 当前小版本的最新补丁 | `0.8` |
 | 最新正式版本 | `latest` |
 
