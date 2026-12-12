@@ -1,9 +1,9 @@
 part of 'player_page.dart';
 
-/// 横滑划满一屏对应片长的 1/10，夹在 1–5 分钟之间：短片一划不至于过头，
-/// 长片也不用来回划（DESIGN.md「内置播放器」）
-const _dragSeekShortest = Duration(minutes: 1);
-const _dragSeekLongest = Duration(minutes: 5);
+/// 横滑划满一屏对应片长的 1/4，夹在 2–20 分钟之间（对齐网易爆米花手感）：
+/// 短片一划不至于过头，长片/综艺大拇指划一下就能跳过几分钟。
+const _dragSeekShortest = Duration(minutes: 2);
+const _dragSeekLongest = Duration(minutes: 20);
 
 /// 竖滑划过屏幕高度的这一比例，亮度或音量从 0 调到满
 const _levelDragSpan = .6;
@@ -13,7 +13,7 @@ const _edgeDeadZone = 24.0;
 
 /// 横滑划满一屏宽度对应的时长，不超过片长
 Duration dragSeekSpan(Duration duration) {
-  var span = duration ~/ 10;
+  var span = duration ~/ 4;
   if (span < _dragSeekShortest) span = _dragSeekShortest;
   if (span > _dragSeekLongest) span = _dragSeekLongest;
   return duration > Duration.zero && span > duration ? duration : span;

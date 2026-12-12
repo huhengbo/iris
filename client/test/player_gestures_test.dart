@@ -3,32 +3,33 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:iris/features/play/player_page.dart';
 
 void main() {
-  test('横滑一屏的时长是片长的 1/10，夹在 1–5 分钟，不超过片长', () {
-    // 短片保底 1 分钟，但不能超过片长本身
+  test('横滑一屏的时长是片长的 1/4，夹在 2–20 分钟，不超过片长', () {
+    // 短片保底 2 分钟，但不能超过片长本身
     expect(
       dragSeekSpan(const Duration(minutes: 5)),
-      const Duration(minutes: 1),
+      const Duration(minutes: 2),
     );
     expect(
       dragSeekSpan(const Duration(seconds: 40)),
       const Duration(seconds: 40),
     );
-    // 中等长度按 1/10
+    // 中等长度按 1/4
     expect(
-      dragSeekSpan(const Duration(minutes: 24)),
-      const Duration(minutes: 2, seconds: 24),
+      dragSeekSpan(const Duration(minutes: 40)),
+      const Duration(minutes: 10),
     );
-    // 长片封顶 5 分钟
-    expect(dragSeekSpan(const Duration(hours: 2)), const Duration(minutes: 5));
+    // 长片封顶 20 分钟
+    expect(dragSeekSpan(const Duration(hours: 2)), const Duration(minutes: 20));
     // 还不知道片长时按保底
-    expect(dragSeekSpan(Duration.zero), const Duration(minutes: 1));
+    expect(dragSeekSpan(Duration.zero), const Duration(minutes: 2));
   });
 
   test('横滑偏移按屏宽比例换算成整秒', () {
     const movie = Duration(hours: 2);
-    expect(dragSeekOffset(400, 800, movie), const Duration(seconds: 150));
-    expect(dragSeekOffset(-800, 800, movie), const Duration(minutes: -5));
-    expect(dragSeekOffset(1, 800, movie), Duration.zero);
+    expect(dragSeekOffset(400, 800, movie), const Duration(minutes: 10));
+    expect(dragSeekOffset(-800, 800, movie), const Duration(minutes: -20));
+    expect(dragSeekOffset(1, 800, movie), const Duration(seconds: 2));
+    expect(dragSeekOffset(0.2, 800, movie), Duration.zero);
     expect(dragSeekOffset(100, 0, movie), Duration.zero);
   });
 

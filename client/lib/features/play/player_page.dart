@@ -48,14 +48,23 @@ class PlayerPage extends ConsumerStatefulWidget {
 
 class _PlayerPageState extends ConsumerState<PlayerPage>
     with WidgetsBindingObserver {
+  static const _mpvUserAgent = 'libmpv';
+
   late PlayerArgs _args = widget.args;
-  final _player = Player();
+  late final bool _tv = ref.read(televisionProvider);
+
+  /// 手机端给 128MB 缓冲（TV 内存受限维持 32MB），让已缓冲范围内的进度拖动 0ms 命中内存
+  late final _player = Player(
+    configuration: PlayerConfiguration(
+      bufferSize: _tv ? 32 * 1024 * 1024 : 128 * 1024 * 1024,
+    ),
+  );
 
   /// 电视的解码器和内存都吃紧：4K HEVC 走默认的「硬解后拷回 CPU 再用 GPU 渲染」会卡死，
   /// 改成硬解直接输出到画面（mediacodec_embed）
   late final _video = VideoController(
     _player,
-    configuration: ref.read(televisionProvider)
+    configuration: _tv
         ? const VideoControllerConfiguration(
             vo: 'mediacodec_embed',
             hwdec: 'mediacodec',
@@ -67,7 +76,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   final _rootFocus = FocusNode(debugLabel: 'player');
   final _playFocus = FocusNode(debugLabel: 'player.play');
   final _seekFocus = FocusNode(debugLabel: 'player.seek');
-  late final bool _tv = ref.read(televisionProvider);
 
   bool _playing = false;
   bool _buffering = true;
@@ -89,6 +97,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   Timer? _hideTimer;
   Timer? _scrubTimer;
   Timer? _seekAccumTimer;
+  Timer? _seekCommitTimer;
   Timer? _errorTimer;
 
   double _rate = 1;
@@ -243,6 +252,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _hideTimer?.cancel();
     _scrubTimer?.cancel();
     _seekAccumTimer?.cancel();
+    _seekCommitTimer?.cancel();
     _errorTimer?.cancel();
     _toastTimer?.cancel();
     _reportTimer?.cancel();
@@ -334,9 +344,49 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _buffer = Duration.zero;
       _subtitlesLoaded = false;
     });
-    await _tuneSeeking();
-    await _player.open(Media(_args.url, start: start));
+    await _tunePlayback();
+    final playUrl = await _resolveDirectUrl(_args.url);
+    if (!mounted || _exiting) return;
+    await _player.open(
+      Media(
+        playUrl,
+        start: start,
+        httpHeaders: const {'User-Agent': _mpvUserAgent},
+      ),
+    );
     if (_rate != 1) await _player.setRate(_rate);
+  }
+
+  /// 预先用与 libmpv 相同的 UA 解析一次 302 跳转，拿到网盘直链直接交给 mpv：
+  /// 避免 FFmpeg 每次大跨度 seek 重连时重复回源站走 TLS + 302，同时配合
+  /// multiple_requests=1 复用 CDN 的 Keep-Alive 连接。失败时退回原地址。
+  Future<String> _resolveDirectUrl(String url) async {
+    if (kIsWeb) return url;
+    final uri = Uri.tryParse(url);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return url;
+    }
+    try {
+      final response = await _dio.headUri<void>(
+        uri,
+        options: Options(
+          followRedirects: false,
+          validateStatus: (_) => true,
+          receiveTimeout: const Duration(seconds: 5),
+          headers: const {'User-Agent': _mpvUserAgent},
+        ),
+      );
+      final status = response.statusCode ?? 0;
+      if (status >= 300 && status < 400) {
+        final location = response.headers.value('location');
+        if (location != null && location.isNotEmpty) {
+          return uri.resolve(location).toString();
+        }
+      }
+    } on Object {
+      // 预解析失败不影响播放，交给 mpv 自行请求原地址
+    }
+    return url;
   }
 
   /// 就地切换媒体源（切集、播放列表连播），保留倍速、画面比例、屏幕方向和现有 mpv 实例。
@@ -405,17 +455,36 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
   }
 
-  /// mpv 默认的绝对跳转是精确跳转：先退回上一个关键帧，再解码到目标位置。网络来源（115 直链）
-  /// 要把这一段全部下载下来，关键帧稀疏的高码率片源跳一次要等很久。改成直接落在关键帧上，
-  /// 偏差在一个关键帧间隔内，和 Emby 系客户端的跳转行为一致。
-  Future<void> _tuneSeeking() async {
+  /// 针对网盘直链优化 mpv 的跳转、缓存与 HTTP 连接复用：
+  /// - hr-seek=no：直接落关键帧，避免下载并解码上一关键帧到目标之间的全部数据；
+  /// - demuxer-max-bytes / back-bytes + readahead：加大前/后向内存缓存，小幅拖动 0ms 命中；
+  /// - stream-lavf-o multiple_requests=1：Range seek 复用同一条 TCP/TLS 连接，不反复握手；
+  /// - cache-pause-wait=0.5：有足够数据即恢复出画，减少「加载中」停留。
+  Future<void> _tunePlayback() async {
     final platform = _player.platform;
     if (platform is! NativePlayer) return;
-    try {
-      // Web 的 NativePlayer stub 没有该原生方法；上面的类型保护保证这里只在 App 执行。
-      await (platform as dynamic).setProperty('hr-seek', 'no');
-    } on Object {
-      // 调不了就保持默认跳转，不影响播放
+    final props = <String, String>{
+      'hr-seek': 'no',
+      'hr-seek-framedrop': 'yes',
+      'cache': 'yes',
+      'cache-secs': _tv ? '30' : '120',
+      'demuxer-readahead-secs': _tv ? '20' : '60',
+      'demuxer-max-bytes': _tv ? '32MiB' : '128MiB',
+      'demuxer-max-back-bytes': _tv ? '16MiB' : '64MiB',
+      'cache-pause-wait': '0.5',
+      'vd-lavc-fast': 'yes',
+      'user-agent': _mpvUserAgent,
+      'stream-lavf-o':
+          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,'
+          'reconnect_delay_max=2,multiple_requests=1',
+    };
+    for (final entry in props.entries) {
+      try {
+        // Web 的 NativePlayer stub 没有该原生方法；上面的类型保护保证这里只在 App 执行。
+        await (platform as dynamic).setProperty(entry.key, entry.value);
+      } on Object {
+        // 个别属性在特定版本不支持时忽略，不影响其余优化
+      }
     }
   }
 
@@ -729,6 +798,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   void _resetSeekAccum() {
     _seekAccumTimer?.cancel();
+    _seekCommitTimer?.cancel();
     _seekAccumTarget = null;
     _seekAccumDelta = Duration.zero;
   }
@@ -752,7 +822,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _showToast(
       '${seconds >= 0 ? '+' : '−'}${seconds.abs()} 秒 · ${formatClock(target)}',
     );
-    await _player.seek(target);
+    // 连续双击/连按防抖：合并短时间内的多次点击为一次网络 seek，避免并发 Range 请求触发限流
+    _seekCommitTimer?.cancel();
+    _seekCommitTimer = Timer(const Duration(milliseconds: 180), () {
+      if (mounted && !_exiting) unawaited(_player.seek(target));
+    });
   }
 
   /// 遥控器在进度条上连按左右键：先累计目标位置，停手后一次性跳转，
