@@ -6,6 +6,31 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'airplay.dart';
 import 'dlna.dart';
 
+/// 同一个局域网地址上如果同时发现了 DLNA 和 AirPlay（如小米电视自带的无线投屏），
+/// 只保留一台，且优先 DLNA（国产电视的 AirPlay 往往需要配对或仅支持 AirPlay 2）。
+bool mergeCastDevice(List<CastDevice> devices, CastDevice incoming) {
+  if (devices.any((d) => d.id == incoming.id)) return false;
+  final host = incoming.controlUrl.host;
+  if (host.isNotEmpty) {
+    final index = devices.indexWhere((d) => d.controlUrl.host == host);
+    if (index != -1) {
+      final existing = devices[index];
+      if (existing.protocol == CastProtocol.airplay &&
+          incoming.protocol == CastProtocol.dlna) {
+        devices[index] = incoming;
+        return true;
+      }
+      if (existing.protocol == CastProtocol.dlna &&
+          incoming.protocol == CastProtocol.airplay) {
+        return false;
+      }
+      if (existing.name == incoming.name) return false;
+    }
+  }
+  devices.add(incoming);
+  return true;
+}
+
 /// 同时搜索多种协议，找到一台推一台。某一种搜不了不影响其他，
 /// 全部都失败而且一台都没找到时才报错。
 class CompositeDiscovery implements CastDiscovery {
@@ -17,6 +42,7 @@ class CompositeDiscovery implements CastDiscovery {
   Stream<CastDevice> search({Duration timeout = const Duration(seconds: 5)}) {
     final controller = StreamController<CastDevice>();
     final subscriptions = <StreamSubscription<CastDevice>>[];
+    final dlnaHosts = <String>{};
     var open = _sources.length;
     var failed = 0;
     var found = false;
@@ -28,6 +54,13 @@ class CompositeDiscovery implements CastDiscovery {
               .search(timeout: timeout)
               .listen(
                 (device) {
+                  final host = device.controlUrl.host;
+                  if (device.protocol == CastProtocol.dlna && host.isNotEmpty) {
+                    dlnaHosts.add(host);
+                  } else if (device.protocol == CastProtocol.airplay &&
+                      dlnaHosts.contains(host)) {
+                    return;
+                  }
                   found = true;
                   controller.add(device);
                 },

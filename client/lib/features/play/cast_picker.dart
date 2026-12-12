@@ -9,9 +9,18 @@ class CastArgs {
     required this.url,
     this.start,
     this.hasSubtitles = false,
+    this.itemId,
+    this.seasonId,
+    this.episodeId,
   });
 
-  factory CastArgs.fromTicket(CastDevice device, PlayTicket ticket) => CastArgs(
+  factory CastArgs.fromTicket(
+    CastDevice device,
+    PlayTicket ticket, {
+    int? itemId,
+    int? seasonId,
+    int? episodeId,
+  }) => CastArgs(
     device: device,
     playableId: ticket.playableId,
     title: ticket.title,
@@ -19,6 +28,9 @@ class CastArgs {
     url: ticket.url!,
     start: ticket.position,
     hasSubtitles: ticket.subtitles.isNotEmpty,
+    itemId: itemId,
+    seasonId: seasonId,
+    episodeId: episodeId,
   );
 
   final CastDevice device;
@@ -29,8 +41,13 @@ class CastArgs {
   final String url;
   final Duration? start;
 
-  /// 有外挂字幕时提示一句，DLNA 投不过去
+  /// 有外挂字幕时标记，DLNA 投不过去
   final bool hasSubtitles;
+
+  /// 剧集投屏无缝切集用
+  final int? itemId;
+  final int? seasonId;
+  final int? episodeId;
 }
 
 // ---- 选电视 ----
@@ -75,7 +92,9 @@ class _DevicePickerState extends ConsumerState<_DevicePicker> {
         .read(castDiscoveryProvider)
         .search()
         .listen(
-          (device) => setState(() => _devices.add(device)),
+          (device) {
+            if (mergeCastDevice(_devices, device)) setState(() {});
+          },
           onError: (Object e) => setState(
             () => _error = e is CastException ? e.message : '搜索时出了问题，请重新搜索',
           ),

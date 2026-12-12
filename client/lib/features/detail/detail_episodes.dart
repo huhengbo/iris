@@ -373,6 +373,25 @@ class _EpisodeRow extends StatelessWidget {
                         fit: StackFit.expand,
                         children: [
                           ArtImage(art: episode.still),
+                          if (episode.watched)
+                            Positioned(
+                              top: 4,
+                              right: 4,
+                              child: DecoratedBox(
+                                decoration: const BoxDecoration(
+                                  color: CinemaColors.scrim,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Padding(
+                                  padding: EdgeInsets.all(2),
+                                  child: Icon(
+                                    Icons.check_circle,
+                                    size: 14,
+                                    color: CinemaColors.amber,
+                                  ),
+                                ),
+                              ),
+                            ),
                           if (progress != null)
                             Positioned(
                               left: 6,
@@ -439,6 +458,7 @@ class _EpisodeRow extends StatelessWidget {
                     itemId: itemId,
                     seasonId: seasonId,
                     episode: episode,
+                    compact: true,
                   ),
                 ],
               ),
@@ -450,17 +470,20 @@ class _EpisodeRow extends StatelessWidget {
   }
 }
 
-/// 一集的行尾操作：已看切换，管理员另有「⋯」。分集列表行和宽屏的横向卡片共用。
+/// 一集的行尾操作：宽屏横向卡片保留已看切换 +「⋯」；手机单列行（[compact]）
+/// 只放单个「⋯」打开底部弹层（投屏、其他播放器、标记已看及管理员操作），释放集名宽度。
 class _EpisodeActions extends ConsumerStatefulWidget {
   const _EpisodeActions({
     required this.itemId,
     required this.seasonId,
     required this.episode,
+    this.compact = false,
   });
 
   final int itemId;
   final int seasonId;
   final Episode episode;
+  final bool compact;
 
   @override
   ConsumerState<_EpisodeActions> createState() => _EpisodeActionsState();
@@ -482,9 +505,148 @@ class _EpisodeActionsState extends ConsumerState<_EpisodeActions> {
     if (mounted) setState(() => _busy = false);
   }
 
+  Future<void> _openSheet() async {
+    final episode = widget.episode;
+    final admin = ref.read(authControllerProvider).value?.isAdmin == true;
+    final platform = ref.read(playPlatformProvider);
+    final castable =
+        episode.versions.isNotEmpty &&
+        platform.players.contains(ExternalPlayer.cast);
+    final hasOtherPlayer =
+        episode.versions.isNotEmpty &&
+        platform.players.contains(ExternalPlayer.builtin) &&
+        platform.players.length > 1;
+    final common = <(String, IconData, String)>[
+      if (castable) ('cast', Icons.cast_rounded, '投屏'),
+      if (hasOtherPlayer) ('otherPlayer', Icons.open_in_new, '使用其他播放器'),
+      if (widget.compact)
+        (
+          'watched',
+          episode.watched
+              ? Icons.check_circle
+              : Icons.check_circle_outline,
+          episode.watched ? '标记未看' : '标记已看',
+        ),
+    ];
+    final management = const <(String, IconData, String)>[
+      ('edit', Icons.edit_outlined, '编辑'),
+      ('subtitles', Icons.subtitles_outlined, '编辑字幕'),
+      ('refresh', Icons.refresh, '刷新元数据'),
+      ('delete', Icons.delete_outline, '删除单集'),
+    ];
+    final groups = [
+      if (common.isNotEmpty) common,
+      if (admin) management,
+    ];
+    if (groups.isEmpty) return;
+    final action = await showPickerSheet<String>(
+      context,
+      builder: (context) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          PickerHeader(
+            title: episode.name ?? '第 ${episode.number} 集',
+          ),
+          for (final (group, actions) in groups.indexed) ...[
+            if (group > 0) const Divider(height: 17, color: CinemaColors.line),
+            for (final (i, (value, icon, label)) in actions.indexed)
+              PickerOption(
+                autofocus: group == 0 && i == 0,
+                icon: icon,
+                title: label,
+                onTap: () => Navigator.pop(context, value),
+              ),
+          ],
+        ],
+      ),
+    );
+    if (action == null || !mounted) return;
+    final subtitle = episode.name ?? '第 ${episode.number} 集';
+    switch (action) {
+      case 'cast':
+        await play(
+          context,
+          PlayRequest(
+            itemId: widget.itemId,
+            target: PlayTarget.episode(episode.id),
+            subtitle: subtitle,
+            recoveryVersions: episode.versions,
+            seasonId: widget.seasonId,
+            episodeId: episode.id,
+          ),
+          forcePlayer: ExternalPlayer.cast,
+        );
+      case 'otherPlayer':
+        await play(
+          context,
+          PlayRequest(
+            itemId: widget.itemId,
+            target: PlayTarget.episode(episode.id),
+            subtitle: subtitle,
+            recoveryVersions: episode.versions,
+            seasonId: widget.seasonId,
+            episodeId: episode.id,
+          ),
+          pickPlayer: true,
+        );
+      case 'watched':
+        await _toggleWatched();
+      case 'edit':
+        await editEpisode(
+          context,
+          ref,
+          episode: episode,
+          seasonId: widget.seasonId,
+        );
+      case 'subtitles':
+        await showEditSubtitlesDialog(
+          context,
+          title: subtitle,
+          versions: episode.versions,
+          onChanged: () {
+            ref
+              ..invalidate(seasonProvider(widget.seasonId))
+              ..invalidate(mediaDetailProvider(widget.itemId));
+          },
+        );
+      case 'refresh':
+        await refreshEpisodeMetadata(
+          context,
+          ref,
+          episodeId: episode.id,
+          seasonId: widget.seasonId,
+        );
+      case 'delete':
+        await deleteEpisodeFromDetail(
+          context,
+          ref,
+          episode: episode,
+          itemId: widget.itemId,
+          seasonId: widget.seasonId,
+        );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final episode = widget.episode;
+    if (widget.compact) {
+      return IconButton(
+        tooltip: '更多操作',
+        onPressed: _busy ? () {} : _openSheet,
+        icon: _busy
+            ? const SizedBox.square(
+                dimension: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.more_horiz, color: CinemaColors.text2),
+      );
+    }
+    final admin = ref.watch(authControllerProvider).value?.isAdmin == true;
+    final castable =
+        episode.versions.isNotEmpty &&
+        ref.watch(playPlatformProvider).players.contains(ExternalPlayer.cast);
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -505,48 +667,11 @@ class _EpisodeActionsState extends ConsumerState<_EpisodeActions> {
               ? null
               : const Icon(Icons.check_circle, color: CinemaColors.amber),
         ),
-        if (ref.watch(authControllerProvider).value?.isAdmin == true)
-          PopupMenuButton<String>(
-            tooltip: '管理单集',
-            onSelected: (action) => switch (action) {
-              'edit' => editEpisode(
-                context,
-                ref,
-                episode: widget.episode,
-                seasonId: widget.seasonId,
-              ),
-              'delete' => deleteEpisodeFromDetail(
-                context,
-                ref,
-                episode: widget.episode,
-                itemId: widget.itemId,
-                seasonId: widget.seasonId,
-              ),
-              'subtitles' => showEditSubtitlesDialog(
-                context,
-                title: widget.episode.name ?? '第 ${widget.episode.number} 集',
-                versions: widget.episode.versions,
-                onChanged: () {
-                  ref
-                    ..invalidate(seasonProvider(widget.seasonId))
-                    ..invalidate(mediaDetailProvider(widget.itemId));
-                },
-              ),
-              _ => refreshEpisodeMetadata(
-                context,
-                ref,
-                episodeId: widget.episode.id,
-                seasonId: widget.seasonId,
-              ),
-            },
-            // 和条目「⋯」同一个顺序：编辑、编辑字幕、刷新元数据、删除
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'edit', child: Text('编辑')),
-              PopupMenuItem(value: 'subtitles', child: Text('编辑字幕')),
-              PopupMenuItem(value: 'refresh', child: Text('刷新元数据')),
-              PopupMenuDivider(),
-              PopupMenuItem(value: 'delete', child: Text('删除单集')),
-            ],
+        if (admin || castable)
+          IconButton(
+            tooltip: '更多操作',
+            onPressed: _openSheet,
+            icon: const Icon(Icons.more_horiz, color: CinemaColors.text2),
           ),
       ],
     );

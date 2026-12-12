@@ -233,4 +233,48 @@ void main() {
       );
     });
   });
+
+  group('mergeCastDevice', () {
+    final dlna = CastDevice(
+      id: 'uuid:tv-1',
+      name: '客厅电视',
+      controlUrl: Uri.parse('http://192.168.100.116:49152/avt_control'),
+      serviceType: 'urn:schemas-upnp-org:service:AVTransport:1',
+    );
+    final airplay = CastDevice(
+      id: 'airplay:tv-1',
+      name: '客厅电视',
+      controlUrl: Uri.parse('http://192.168.100.116:7000'),
+      serviceType: 'airplay',
+      protocol: CastProtocol.airplay,
+    );
+    final otherAirplay = CastDevice(
+      id: 'airplay:apple-tv',
+      name: 'Apple TV',
+      controlUrl: Uri.parse('http://192.168.100.200:7000'),
+      serviceType: 'airplay',
+      protocol: CastProtocol.airplay,
+    );
+
+    test('keeps DLNA and drops AirPlay on the same host', () {
+      final devices = <CastDevice>[];
+      expect(mergeCastDevice(devices, dlna), isTrue);
+      expect(mergeCastDevice(devices, airplay), isFalse);
+      expect(devices, [dlna]);
+    });
+
+    test('upgrades AirPlay to DLNA when DLNA arrives later on same host', () {
+      final devices = <CastDevice>[];
+      expect(mergeCastDevice(devices, airplay), isTrue);
+      expect(mergeCastDevice(devices, dlna), isTrue);
+      expect(devices, [dlna]);
+    });
+
+    test('keeps AirPlay devices on different hosts', () {
+      final devices = <CastDevice>[];
+      expect(mergeCastDevice(devices, dlna), isTrue);
+      expect(mergeCastDevice(devices, otherAirplay), isTrue);
+      expect(devices, [dlna, otherAirplay]);
+    });
+  });
 }

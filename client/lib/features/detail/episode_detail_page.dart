@@ -114,6 +114,29 @@ class _EpisodeDetailPageState extends ConsumerState<EpisodeDetailPage> {
                 controller: _scroll,
                 title: barTitle,
                 revealOffset: detailArtHeight(width) * 0.58,
+                onCast: switch ((detail, season)) {
+                  (
+                    AsyncData(value: final media),
+                    AsyncData(value: final seasonData),
+                  )
+                      when ref
+                          .watch(playPlatformProvider)
+                          .players
+                          .contains(ExternalPlayer.cast) =>
+                    () {
+                      final ep = seasonData.episodes
+                          .where((e) => e.id == widget.episodeId)
+                          .firstOrNull;
+                      if (ep == null || ep.versions.isEmpty) return;
+                      _play(
+                        media,
+                        seasonData,
+                        ep,
+                        forcePlayer: ExternalPlayer.cast,
+                      );
+                    },
+                  _ => null,
+                },
               ),
             ],
           );
@@ -186,6 +209,12 @@ class _EpisodeDetailPageState extends ConsumerState<EpisodeDetailPage> {
               subtitleId: _subtitleId,
               busy: _busy,
               admin: ref.watch(authControllerProvider).value?.isAdmin ?? false,
+              castable:
+                  episode.versions.isNotEmpty &&
+                  ref
+                      .watch(playPlatformProvider)
+                      .players
+                      .contains(ExternalPlayer.cast),
               onPlay: onPlay,
               onToggleWatched: () => _toggleWatched(episode),
               onVersion: (id) => setState(() {
@@ -194,7 +223,7 @@ class _EpisodeDetailPageState extends ConsumerState<EpisodeDetailPage> {
               }),
               onSubtitle: (id) => setState(() => _subtitleId = id),
               onSubtitleAdded: _onSubtitleAdded,
-              onMore: () => _more(episode),
+              onMore: () => _more(media, season, episode),
             ),
           ),
         ),
@@ -242,7 +271,13 @@ class _EpisodeDetailPageState extends ConsumerState<EpisodeDetailPage> {
 
   /// 版本和字幕在页面上已经选好，播放器选择里不再重复选版本；
   /// 版本只在签发失败时作为备选。
-  Future<void> _play(MediaDetail media, SeasonDetail season, Episode episode) {
+  Future<void> _play(
+    MediaDetail media,
+    SeasonDetail season,
+    Episode episode, {
+    ExternalPlayer? forcePlayer,
+    bool pickPlayer = false,
+  }) {
     final versionId = _versionId;
     return play(
       context,
@@ -258,7 +293,11 @@ class _EpisodeDetailPageState extends ConsumerState<EpisodeDetailPage> {
         ].join(' · '),
         recoveryVersions: episode.versions,
         subtitleId: _subtitleId,
+        seasonId: season.id,
+        episodeId: episode.id,
       ),
+      forcePlayer: forcePlayer,
+      pickPlayer: pickPlayer,
     );
   }
 
@@ -282,9 +321,35 @@ class _EpisodeDetailPageState extends ConsumerState<EpisodeDetailPage> {
     }
   }
 
-  /// 管理员的「⋯」：和剧集详情的「⋯」同样的弹层和写法，只列单集能做的操作，
-  /// 顺序也一样（编辑 → 刷新元数据 → 删除）。
-  Future<void> _more(Episode episode) async {
+  /// 单集的「⋯」：支持投屏时排在最前；管理员另有编辑 → 编辑字幕 → 刷新元数据 → 删除。
+  Future<void> _more(
+    MediaDetail media,
+    SeasonDetail season,
+    Episode episode,
+  ) async {
+    final admin = ref.read(authControllerProvider).value?.isAdmin ?? false;
+    final platform = ref.read(playPlatformProvider);
+    final castable =
+        episode.versions.isNotEmpty &&
+        platform.players.contains(ExternalPlayer.cast);
+    final hasOtherPlayer =
+        episode.versions.isNotEmpty &&
+        platform.players.contains(ExternalPlayer.builtin) &&
+        platform.players.length > 1;
+    final playback = [
+      if (castable) ('cast', Icons.cast_rounded, '投屏'),
+      if (hasOtherPlayer) ('otherPlayer', Icons.open_in_new, '使用其他播放器'),
+    ];
+    final groups = [
+      if (playback.isNotEmpty) playback,
+      if (admin)
+        const [
+          ('edit', Icons.edit_outlined, '编辑'),
+          ('subtitles', Icons.subtitles_outlined, '编辑字幕'),
+          ('refresh', Icons.refresh, '刷新元数据'),
+          ('delete', Icons.delete_outline, '删除单集'),
+        ],
+    ];
     final action = await showPickerSheet<String>(
       context,
       builder: (context) => Column(
@@ -295,23 +360,25 @@ class _EpisodeDetailPageState extends ConsumerState<EpisodeDetailPage> {
             title: '更多操作',
             subtitle: episode.name ?? '第 ${episode.number} 集',
           ),
-          for (final (i, (value, icon, label)) in const [
-            ('edit', Icons.edit_outlined, '编辑'),
-            ('subtitles', Icons.subtitles_outlined, '编辑字幕'),
-            ('refresh', Icons.refresh, '刷新元数据'),
-            ('delete', Icons.delete_outline, '删除单集'),
-          ].indexed)
-            PickerOption(
-              autofocus: i == 0,
-              icon: icon,
-              title: label,
-              onTap: () => Navigator.pop(context, value),
-            ),
+          for (final (group, actions) in groups.indexed) ...[
+            if (group > 0) const Divider(height: 17, color: CinemaColors.line),
+            for (final (i, (value, icon, label)) in actions.indexed)
+              PickerOption(
+                autofocus: group == 0 && i == 0,
+                icon: icon,
+                title: label,
+                onTap: () => Navigator.pop(context, value),
+              ),
+          ],
         ],
       ),
     );
     if (!mounted) return;
     switch (action) {
+      case 'cast':
+        await _play(media, season, episode, forcePlayer: ExternalPlayer.cast);
+      case 'otherPlayer':
+        await _play(media, season, episode, pickPlayer: true);
       case 'edit':
         await editEpisode(
           context,
@@ -361,6 +428,7 @@ class _Info extends StatelessWidget {
     required this.subtitleId,
     required this.busy,
     required this.admin,
+    required this.castable,
     required this.onPlay,
     required this.onToggleWatched,
     required this.onVersion,
@@ -376,6 +444,7 @@ class _Info extends StatelessWidget {
   final int? subtitleId;
   final bool busy;
   final bool admin;
+  final bool castable;
   final VoidCallback? onPlay;
   final VoidCallback onToggleWatched;
   final ValueChanged<int?> onVersion;
@@ -472,7 +541,7 @@ class _Info extends StatelessWidget {
               seasonId: season.id,
             ),
             PlaylistButton(itemId: media.card.id, episodeId: episode.id),
-            if (admin) DetailMoreButton(onPressed: onMore),
+            if (admin || castable) DetailMoreButton(onPressed: onMore),
           ],
         ),
         if (episode.versions.isNotEmpty) ...[

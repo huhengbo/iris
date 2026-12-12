@@ -17,6 +17,7 @@ import '../../core/format.dart';
 import '../../core/providers.dart';
 import '../../core/widgets/async_view.dart';
 import '../../core/widgets/expandable_text.dart';
+import '../../core/widgets/picker_sheet.dart';
 import '../../core/widgets/skeleton.dart';
 import '../../core/widgets/snack.dart';
 import '../../core/widgets/text_prompt.dart';
@@ -24,6 +25,7 @@ import '../library/art_image.dart';
 import '../library/browse_api.dart';
 import '../library/poster_card.dart';
 import '../play/play_api.dart';
+import '../play/play_launcher.dart';
 import '../subtitles/edit_subtitles_dialog.dart';
 import '../watchlist/watchlist_button.dart';
 import '../admin/catalog_api.dart';
@@ -243,6 +245,22 @@ class _DetailScrollState extends ConsumerState<_DetailScroll> {
           controller: _scroll,
           title: card?.title,
           revealOffset: detailArtHeight(widget.width) * 0.58,
+          onCast:
+              detail != null &&
+                  ref
+                      .watch(playPlatformProvider)
+                      .players
+                      .contains(ExternalPlayer.cast) &&
+                  (detail.card.kind == MediaKind.movie
+                      ? detail.versions.isNotEmpty
+                      : detail.nextEpisode != null)
+              ? () => playMedia(
+                  context,
+                  detail,
+                  version: _selectedVersion(detail),
+                  forcePlayer: ExternalPlayer.cast,
+                )
+              : null,
         ),
       ],
     );
@@ -411,7 +429,7 @@ class _Info extends StatelessWidget {
                 watchlisted: detail.watchlisted,
               ),
               if (admin) _EditButton(card: detail.card),
-              _MoreButton(detail: detail),
+              _MoreButton(detail: detail, version: selectedVersion),
             ],
           ),
           if (detail.versions.isNotEmpty) ...[
@@ -432,12 +450,13 @@ class _Info extends StatelessWidget {
   }
 }
 
-/// 「⋯」：所有人都能用。普通用户是收藏、加入播放列表、获取信息；
+/// 「⋯」：所有人都能用。普通用户是投屏（支持时）、收藏、加入播放列表、获取信息；
 /// 管理员另有修正匹配、刷新元数据、删除等，和海报长按是同一套菜单。
 class _MoreButton extends ConsumerWidget {
-  const _MoreButton({required this.detail});
+  const _MoreButton({required this.detail, this.version});
 
   final MediaDetail detail;
+  final MediaVersion? version;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -447,6 +466,7 @@ class _MoreButton extends ConsumerWidget {
         ref,
         detail.card,
         detail: detail,
+        version: version,
         inDetail: true,
       ),
     );

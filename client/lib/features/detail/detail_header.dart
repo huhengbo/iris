@@ -115,11 +115,15 @@ class DetailTopBar extends ConsumerStatefulWidget {
     required this.controller,
     required this.revealOffset,
     this.title,
+    this.onCast,
   });
 
   final ScrollController controller;
   final double revealOffset;
   final String? title;
+
+  /// Plex 风格：支持投屏时常驻顶栏右侧
+  final VoidCallback? onCast;
 
   @override
   ConsumerState<DetailTopBar> createState() => _DetailTopBarState();
@@ -220,6 +224,15 @@ class _DetailTopBarState extends ConsumerState<DetailTopBar> {
                         : const SizedBox.shrink(key: ValueKey('empty')),
                   ),
                 ),
+                if (widget.onCast case final onCast?) ...[
+                  const SizedBox(width: 8),
+                  _TopBarButton(
+                    tooltip: '投屏',
+                    scrolled: _scrolled,
+                    icon: Icons.cast_rounded,
+                    onPressed: onCast,
+                  ),
+                ],
                 if (showQuickNav) ...[
                   const SizedBox(width: 8),
                   _TopBarButton(
@@ -465,7 +478,7 @@ class DetailActions extends StatelessWidget {
               if (buttons.isNotEmpty) ...[
                 const SizedBox(height: _gap),
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
+                  mainAxisAlignment: MainAxisAlignment.start,
                   children: [
                     for (final (i, button) in buttons.indexed) ...[
                       if (i > 0) const SizedBox(width: _gap),

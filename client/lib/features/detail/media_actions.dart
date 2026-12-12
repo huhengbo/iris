@@ -19,6 +19,8 @@ Future<void> playMedia(
   MediaDetail detail, {
   MediaVersion? version,
   int? subtitleId,
+  ExternalPlayer? forcePlayer,
+  bool pickPlayer = false,
 }) async {
   final next = detail.nextEpisode;
   final target = next != null
@@ -38,7 +40,11 @@ Future<void> playMedia(
       ].join(' · '),
       recoveryVersions: detail.versions,
       subtitleId: next == null ? subtitleId : null,
+      seasonId: next?.seasonId,
+      episodeId: next?.id,
     ),
+    forcePlayer: forcePlayer,
+    pickPlayer: pickPlayer,
   );
 }
 

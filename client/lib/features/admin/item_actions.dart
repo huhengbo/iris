@@ -16,12 +16,15 @@ import '../detail/media_actions.dart';
 import '../detail/media_info_view.dart';
 import '../library/browse_api.dart';
 import '../library/collections_page.dart';
+import '../play/play_api.dart';
 import '../play/playlist_actions.dart';
 import '../subtitles/edit_subtitles_dialog.dart';
 import 'catalog_api.dart';
 import 'tasks_api.dart';
 
 enum ItemAction {
+  cast(Icons.cast_rounded, '投屏'),
+  otherPlayer(Icons.open_in_new, '使用其他播放器'),
   favorite(Icons.favorite_border, '收藏'),
   unfavorite(Icons.favorite, '取消收藏'),
   watchlist(Icons.bookmark_border, '加入稍后观看'),
@@ -163,11 +166,15 @@ Future<ItemAction?> showItemActionsMenu(
   required String title,
   required MediaDetail detail,
   required bool admin,
+  bool withCast = false,
+  bool withOtherPlayer = false,
   bool withWatchlist = false,
   bool withRemoveResume = false,
 }) {
   final movie = detail.card.kind == MediaKind.movie;
   final common = [
+    if (withCast) ItemAction.cast,
+    if (withOtherPlayer) ItemAction.otherPlayer,
     detail.favorite ? ItemAction.unfavorite : ItemAction.favorite,
     if (withWatchlist)
       detail.watchlisted ? ItemAction.unwatchlist : ItemAction.watchlist,
@@ -219,6 +226,7 @@ Future<void> showItemActions(
   WidgetRef ref,
   MediaCard item, {
   MediaDetail? detail,
+  MediaVersion? version,
   bool inDetail = false,
   bool withWatchlist = false,
   bool withRemoveResume = false,
@@ -229,11 +237,22 @@ Future<void> showItemActions(
   final admin =
       (await ref.read(authControllerProvider.future))?.isAdmin ?? false;
   if (!context.mounted) return;
+  final platform = ref.read(playPlatformProvider);
+  final playable = media.card.kind == MediaKind.movie
+      ? media.versions.isNotEmpty
+      : media.nextEpisode != null;
+  final castable = playable && platform.players.contains(ExternalPlayer.cast);
+  final hasOtherPlayer =
+      playable &&
+      platform.players.contains(ExternalPlayer.builtin) &&
+      platform.players.length > 1;
   final action = await showItemActionsMenu(
     context,
     title: item.title,
     detail: media,
     admin: admin,
+    withCast: castable,
+    withOtherPlayer: hasOtherPlayer,
     withWatchlist: withWatchlist,
     withRemoveResume: withRemoveResume,
   );
@@ -259,6 +278,15 @@ Future<void> showItemActions(
 
   try {
     switch (action) {
+      case ItemAction.cast:
+        await playMedia(
+          context,
+          media,
+          version: version,
+          forcePlayer: ExternalPlayer.cast,
+        );
+      case ItemAction.otherPlayer:
+        await playMedia(context, media, version: version, pickPlayer: true);
       case ItemAction.favorite || ItemAction.unfavorite:
         final favorite = action == ItemAction.favorite;
         await setFavorite(ref, item, favorite: favorite);

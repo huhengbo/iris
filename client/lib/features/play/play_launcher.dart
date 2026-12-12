@@ -30,6 +30,8 @@ class PlayRequest {
     this.recoveryVersions = const [],
     this.subtitleId,
     this.playlistId,
+    this.seasonId,
+    this.episodeId,
   });
 
   /// 所属作品，播放后刷新它的详情（接着看的一集会变）
@@ -50,6 +52,10 @@ class PlayRequest {
 
   /// 从播放列表播放。连播只有内置播放器能做，有内置播放器时不再让用户选。
   final int? playlistId;
+
+  /// 剧集投屏切集用：当前所在的季和集
+  final int? seasonId;
+  final int? episodeId;
 }
 
 typedef PlayChoice = ({ExternalPlayer player, int? versionId, bool remember});
@@ -176,8 +182,14 @@ PlayFailureInfo playFailureInfo(
   );
 }
 
-/// 播放：选播放器（记住了且不用选版本时跳过）→ 签发播放链接 → 内置播放、投屏、调起或显示链接。
-Future<void> play(BuildContext context, PlayRequest request) async {
+/// 播放：Plex 逻辑——有内置播放器且未记住外部播放器时直接用内置播放器开播（不弹窗打断）；
+/// 需要换播放器时传入 [pickPlayer] = true，直接投屏时传入 [forcePlayer] = ExternalPlayer.cast。
+Future<void> play(
+  BuildContext context,
+  PlayRequest request, {
+  ExternalPlayer? forcePlayer,
+  bool pickPlayer = false,
+}) async {
   final container = ProviderScope.containerOf(context, listen: false);
   final platform = container.read(playPlatformProvider);
   final network = container.read(networkStatusProvider);
@@ -188,19 +200,25 @@ Future<void> play(BuildContext context, PlayRequest request) async {
   );
   if (!context.mounted || !cellularCheck.allowed) return;
   var cellularConfirmed = cellularCheck.cellular;
-  final remembered = await container.read(defaultPlayerProvider.future);
+  final remembered = forcePlayer == null && !pickPlayer
+      ? await container.read(defaultPlayerProvider.future)
+      : null;
   if (!context.mounted) return;
 
   var target = request.target;
   int? subtitleId = request.subtitleId;
-  var player = ExternalPlayer.builtin;
+  var player = forcePlayer ?? ExternalPlayer.builtin;
   final pickVersion = request.versions.length > 1;
-  if (request.playlistId != null &&
-      platform.players.contains(ExternalPlayer.builtin)) {
+  final hasBuiltin = platform.players.contains(ExternalPlayer.builtin);
+  if (forcePlayer != null) {
+    player = forcePlayer;
+  } else if (!pickPlayer && request.playlistId != null && hasBuiltin) {
     player = ExternalPlayer.builtin;
-  } else if (remembered != null && !pickVersion) {
+  } else if (!pickPlayer && remembered != null && !pickVersion) {
     player = remembered;
-  } else if (platform.players.length == 1 && !pickVersion) {
+  } else if (!pickPlayer && hasBuiltin && !pickVersion) {
+    player = ExternalPlayer.builtin;
+  } else if (!pickPlayer && platform.players.length == 1 && !pickVersion) {
     player = platform.players.single;
   } else {
     final choice = await showPlayerPicker(
@@ -352,8 +370,16 @@ Future<void> _cast(
   CastDevice device,
   PlayTicket ticket,
 ) async {
-  await GoRouter.of(context)
-      .push<void>('/cast', extra: CastArgs.fromTicket(device, ticket));
+  await GoRouter.of(context).push<void>(
+    '/cast',
+    extra: CastArgs.fromTicket(
+      device,
+      ticket,
+      itemId: request.itemId,
+      seasonId: request.seasonId,
+      episodeId: request.episodeId,
+    ),
+  );
   // 投屏页退出前已存好进度
   _refresh(container, request);
 }
