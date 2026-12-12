@@ -179,9 +179,13 @@ def test_playback_info_includes_reported_media_streams(
     source = next(s for s in info["MediaSources"] if s["Id"] == enc(small["id"], 6))
     streams = source["MediaStreams"]
     assert {stream["Type"] for stream in streams} == {"Video", "Audio", "Subtitle"}
+    assert all(isinstance(stream.get("IsExternal"), bool) for stream in streams)
     video = next(stream for stream in streams if stream["Type"] == "Video")
     assert (video["Codec"], video["Width"], video["Height"]) == ("hevc", 3840, 2160)
-    external = [stream for stream in streams if stream.get("IsExternal")]
+    assert video["IsExternal"] is False
+    audio = next(stream for stream in streams if stream["Type"] == "Audio")
+    assert audio["IsExternal"] is False
+    external = [stream for stream in streams if stream["IsExternal"]]
     assert len(external) == 1
     assert external[0]["DeliveryMethod"] == "External"
     assert "api_key=" in external[0]["DeliveryUrl"]

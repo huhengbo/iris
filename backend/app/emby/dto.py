@@ -206,6 +206,7 @@ def _streams(media: MediaInfo | None) -> tuple[list[dict[str, Any]], int | None,
             "Codec": media.video_codec,
             "Width": media.width,
             "Height": media.height,
+            "IsExternal": False,
             "IsDefault": True,
             "VideoRange": "HDR" if media.hdr else "SDR",
         }
@@ -221,6 +222,7 @@ def _streams(media: MediaInfo | None) -> tuple[list[dict[str, Any]], int | None,
                 "Title": track.title,
                 "DisplayTitle": track.title or track.language or track.codec,
                 "Channels": track.channels,
+                "IsExternal": False,
                 "IsDefault": track.default or audio_index is None,
             }
         )
