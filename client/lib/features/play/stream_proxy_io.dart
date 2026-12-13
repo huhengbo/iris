@@ -103,6 +103,9 @@ class LocalStreamProxy {
   /// 当前是否正通过本地并发代理提供媒体流。
   bool get active => _session != null && !_closed;
 
+  /// 当前生效的最大上游并发数（遇到 403/429 时会自动降档）。
+  int get effectiveConcurrency => _session?.effectiveConcurrency ?? 0;
+
   /// 探测上游是否支持 Range 并发拉流；支持时返回 `http://127.0.0.1:<port>/...`，
   /// 否则返回已解析的直链（或原地址）作为透明回退。
   Future<String> prepare(String sourceUrl, {String? resolvedUrl}) async {
@@ -177,9 +180,11 @@ class LocalStreamProxy {
   HttpClient _ensureClient() {
     return _client ??= HttpClient()
       ..userAgent = userAgent
+      ..autoUncompress = false
       ..connectionTimeout = const Duration(seconds: 10)
-      ..idleTimeout = const Duration(seconds: 20)
-      ..maxConnectionsPerHost = maxConcurrency + 1;
+      ..idleTimeout = const Duration(seconds: 30)
+      // 严格对齐 maxConcurrency，避免探活或复用池多开出第 4 条连接触发 115 的 403
+      ..maxConnectionsPerHost = maxConcurrency;
   }
 
   Future<HttpServer> _ensureServer() async {
@@ -351,14 +356,23 @@ class _ActiveReader {
     required this.id,
     required this.currentChunk,
     required this.endChunk,
-    required this.speculativePrefetch,
+    required this.allowSpeculativePrefetch,
+    required this.prefetchRampBytes,
   });
 
   final int id;
   int currentChunk;
   final int endChunk;
-  final bool speculativePrefetch;
+  final bool allowSpeculativePrefetch;
+
+  /// 读者已顺序消费的字节数：达到阈值后才开启多路向后预取，
+  /// 避免 mpv 开播探测头部/尾部 MKV Cues（只读几十 KB 就断开）时白白拉起并中止多条连接。
+  int bytesServed = 0;
+  final int prefetchRampBytes;
   bool closed = false;
+
+  bool get speculativePrefetch =>
+      allowSpeculativePrefetch && bytesServed >= prefetchRampBytes;
 }
 
 /// 滑动时间窗实时速率计（最近 2 秒）。
@@ -409,7 +423,8 @@ class _ProxySession {
     required this.resolveDirectUrl,
     required this.retryBackoff,
     required this.refreshCooldown,
-  }) : totalChunks = (totalSize + chunkSize - 1) ~/ chunkSize;
+  }) : totalChunks = (totalSize + chunkSize - 1) ~/ chunkSize,
+       effectiveConcurrency = maxConcurrency;
 
   final String id;
   final String sourceUrl;
@@ -420,6 +435,7 @@ class _ProxySession {
   final HttpClient client;
   final String userAgent;
   final int maxConcurrency;
+  int effectiveConcurrency;
   final int chunkSize;
   final int prefetchChunks;
   final int maxCachedChunks;
@@ -502,12 +518,14 @@ class _ProxySession {
     final endChunk = end ~/ chunkSize;
     // 明确的小区间 Range（例如探测头部或尾部的 MKV Cues）不做向后激进预取，
     // 避免浪费 115 并发槽位。
-    final speculative = length > chunkSize;
+    final allowSpeculative = length > chunkSize;
+    final rampBytes = math.min(256 * 1024, chunkSize ~/ 2);
     final reader = _ActiveReader(
       id: ++_nextReaderId,
       currentChunk: startChunk,
       endChunk: endChunk,
-      speculativePrefetch: speculative,
+      allowSpeculativePrefetch: allowSpeculative,
+      prefetchRampBytes: rampBytes,
     );
     _readers.add(reader);
 
@@ -555,6 +573,11 @@ class _ProxySession {
               );
               response.add(slice);
               cursor += slice.length;
+              final wasPrefetching = reader.speculativePrefetch;
+              reader.bytesServed += slice.length;
+              if (!wasPrefetching && reader.speculativePrefetch) {
+                _pump();
+              }
               unflushedBytes += slice.length;
               if (unflushedBytes >= flushThreshold) {
                 await response.flush();
@@ -662,8 +685,8 @@ class _ProxySession {
       }
     }
 
-    // 2. 按优先级填满并发槽位（全局严格 <= maxConcurrency）
-    while (_activeDownloads.length < maxConcurrency) {
+    // 2. 按优先级填满并发槽位（全局严格 <= effectiveConcurrency）
+    while (_activeDownloads.length < effectiveConcurrency) {
       final nextIndex = _pickNextChunkToDownload();
       if (nextIndex == null) break;
       final slot = _acquireSlot(nextIndex);
@@ -732,7 +755,7 @@ class _ProxySession {
   }
 
   Future<void> _runDownload(_ChunkSlot slot) async {
-    const maxAttempts = 3;
+    const maxAttempts = 4;
     try {
       for (var attempt = 1; attempt <= maxAttempts; attempt++) {
         if (_disposed || slot.state == _ChunkState.cancelled) return;
@@ -744,14 +767,25 @@ class _ProxySession {
             slot.notifyWaiters();
             return;
           }
-          // 401/403/410 可能是直链过期或瞬时并发释放延迟：等待后刷新直链重试
+          // 403/429 在多路并发时通常是上游单链并发上限（如 115 限 3 路或旧连接未释放）：
+          // 先降一档并发避免持续撞 403；若已降至单路或收到 401/410 则刷新 302 直链。
           if ((status == HttpStatus.unauthorized ||
                   status == HttpStatus.forbidden ||
-                  status == HttpStatus.gone) &&
+                  status == HttpStatus.gone ||
+                  status == HttpStatus.tooManyRequests) &&
               attempt < maxAttempts) {
+            final isConcurrencyLimit =
+                (status == HttpStatus.forbidden ||
+                    status == HttpStatus.tooManyRequests) &&
+                effectiveConcurrency > 1;
+            if (isConcurrencyLimit) {
+              effectiveConcurrency = math.max(1, effectiveConcurrency - 1);
+            }
             await Future<void>.delayed(retryBackoff * attempt);
             if (_disposed || slot.state == _ChunkState.cancelled) return;
-            await _refreshDirectUrl();
+            if (!isConcurrencyLimit || attempt >= 2) {
+              await _refreshDirectUrl();
+            }
             continue;
           }
           throw HttpException('Upstream returned HTTP $status');
@@ -839,13 +873,18 @@ class _ProxySession {
     }
 
     armIdleTimer();
+    var streamEnded = false;
     final sub = response.listen(
       (data) {
         if (_disposed || slot.state == _ChunkState.cancelled) return;
         armIdleTimer();
         final remaining = slot.expectedLength - slot.received;
         if (remaining <= 0) {
-          if (!done.isCompleted) done.complete();
+          // 仅当上游返回 200 全量流时才提前截断；206 响应必须等 onDone 自然结束，
+          // 否则 sub.cancel() 会破坏 HttpClient 的 Keep-Alive 连接复用并发送 TCP RST。
+          if (status == HttpStatus.ok && !done.isCompleted) {
+            done.complete();
+          }
           return;
         }
         final toCopy = math.min(data.length, remaining);
@@ -853,14 +892,18 @@ class _ProxySession {
         slot.received += toCopy;
         speedMeter.record(toCopy);
         slot.notifyWaiters();
-        if (slot.received >= slot.expectedLength && !done.isCompleted) {
+        if (status == HttpStatus.ok &&
+            slot.received >= slot.expectedLength &&
+            !done.isCompleted) {
           done.complete();
         }
       },
       onDone: () {
+        streamEnded = true;
         if (!done.isCompleted) done.complete();
       },
       onError: (Object err, StackTrace st) {
+        streamEnded = true;
         if (!done.isCompleted) done.completeError(err, st);
       },
       cancelOnError: true,
@@ -877,7 +920,11 @@ class _ProxySession {
       if (slot.activeSubscription == sub) {
         slot.activeSubscription = null;
       }
-      await sub.cancel().catchError((Object _) {});
+      // 正常读到 EOF（streamEnded == true）时不调用 sub.cancel()，让底层 TCP/TLS
+      // 连接干净地回到 Keep-Alive 连接池被下一块复用。
+      if (!streamEnded) {
+        await sub.cancel().catchError((Object _) {});
+      }
     }
 
     if (_disposed || slot.state == _ChunkState.cancelled) return 0;

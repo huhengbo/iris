@@ -300,5 +300,119 @@ void main() {
         await upstream.close(force: true);
       }
     });
+
+    test('分片之间复用 Keep-Alive 连接，不会每块新建 TCP 连接', () async {
+      // 256 KiB 文件，每块 32 KiB（共 8 块），并发上限 3
+      final payload = _makePayload(256 * 1024);
+      final remotePorts = <int>{};
+
+      final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      upstream.listen((req) async {
+        final port = req.connectionInfo?.remotePort;
+        if (port != null) remotePorts.add(port);
+        final parsed = parseByteRange(
+          req.headers.value(HttpHeaders.rangeHeader),
+          payload.length,
+        )!;
+        req.response.statusCode = HttpStatus.partialContent;
+        req.response.headers
+          ..set(HttpHeaders.acceptRangesHeader, 'bytes')
+          ..set(
+            HttpHeaders.contentRangeHeader,
+            'bytes ${parsed.start}-${parsed.end}/${payload.length}',
+          )
+          ..set(
+            HttpHeaders.contentLengthHeader,
+            '${parsed.end - parsed.start + 1}',
+          );
+        req.response.add(payload.sublist(parsed.start, parsed.end + 1));
+        await req.response.close();
+      });
+
+      final proxy = LocalStreamProxy(
+        maxConcurrency: 3,
+        chunkSize: 32 * 1024,
+        prefetchChunks: 4,
+        maxCachedChunks: 6,
+        minProxySize: 64 * 1024,
+      );
+
+      try {
+        final localUrl = await proxy.prepare(
+          'http://127.0.0.1:${upstream.port}/keepalive.mkv',
+        );
+        final res = await _httpGet(client, localUrl, range: 'bytes=0-');
+        expect(res.statusCode, HttpStatus.partialContent);
+        expect(res.body, payload);
+        // 8 个分片 + 1 次探测，全部复用 <= 3 条 Keep-Alive TCP 连接
+        expect(remotePorts.length, lessThanOrEqualTo(3));
+      } finally {
+        await proxy.close();
+        await upstream.close(force: true);
+      }
+    });
+
+    test('上游并发超过 2 路返回 403 时自动降档并无感续传', () async {
+      final payload = _makePayload(192 * 1024);
+      var inFlight = 0;
+
+      final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      upstream.listen((req) async {
+        final parsed = parseByteRange(
+          req.headers.value(HttpHeaders.rangeHeader),
+          payload.length,
+        )!;
+        final isProbe = parsed.start == 0 && parsed.end == 0;
+        if (!isProbe) {
+          inFlight++;
+          if (inFlight > 2) {
+            inFlight--;
+            req.response.statusCode = HttpStatus.forbidden;
+            await req.response.close();
+            return;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 35));
+        }
+        try {
+          req.response.statusCode = HttpStatus.partialContent;
+          req.response.headers
+            ..set(HttpHeaders.acceptRangesHeader, 'bytes')
+            ..set(
+              HttpHeaders.contentRangeHeader,
+              'bytes ${parsed.start}-${parsed.end}/${payload.length}',
+            )
+            ..set(
+              HttpHeaders.contentLengthHeader,
+              '${parsed.end - parsed.start + 1}',
+            );
+          req.response.add(payload.sublist(parsed.start, parsed.end + 1));
+          await req.response.close();
+        } finally {
+          if (!isProbe) inFlight--;
+        }
+      });
+
+      final proxy = LocalStreamProxy(
+        maxConcurrency: 3,
+        chunkSize: 32 * 1024,
+        prefetchChunks: 4,
+        maxCachedChunks: 6,
+        minProxySize: 64 * 1024,
+        retryBackoff: const Duration(milliseconds: 25),
+      );
+
+      try {
+        final localUrl = await proxy.prepare(
+          'http://127.0.0.1:${upstream.port}/capped.mkv',
+        );
+        final res = await _httpGet(client, localUrl, range: 'bytes=0-');
+        expect(res.statusCode, HttpStatus.partialContent);
+        expect(res.body, payload);
+        expect(proxy.effectiveConcurrency, lessThanOrEqualTo(2));
+      } finally {
+        await proxy.close();
+        await upstream.close(force: true);
+      }
+    });
   });
 }

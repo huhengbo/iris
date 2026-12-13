@@ -64,9 +64,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   /// 本地 3 并发 Range 预取代理：突破 libmpv 单连接在网盘 CDN 上的速度上限
   late final _streamProxy = LocalStreamProxy(
     maxConcurrency: 3,
-    chunkSize: _tv ? 2 * 1024 * 1024 : 4 * 1024 * 1024,
-    prefetchChunks: _tv ? 3 : 5,
-    maxCachedChunks: _tv ? 8 : 12,
+    chunkSize: _tv ? 4 * 1024 * 1024 : 8 * 1024 * 1024,
+    prefetchChunks: _tv ? 3 : 4,
+    maxCachedChunks: _tv ? 6 : 8,
     userAgent: _mpvUserAgent,
     resolveDirectUrl: _resolveDirectUrlOrNull,
   );
@@ -1577,6 +1577,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final bufferAhead = _buffer > _position
         ? _buffer - _position
         : Duration.zero;
+    final speedText = formatTransferSpeed(_downloadBytesPerSec);
+    final modeTag = _streamProxy.active
+        ? '${_streamProxy.effectiveConcurrency}路'
+        : '直连';
     return PlayerStatsInfo(
       resolution: resolution,
       videoCodec: videoCodec,
@@ -1584,7 +1588,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       hwdec: _hwdec,
       rate: _rate,
       bufferAhead: bufferAhead,
-      speed: formatTransferSpeed(_downloadBytesPerSec),
+      speed: '$speedText · $modeTag',
     );
   }
 

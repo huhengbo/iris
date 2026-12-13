@@ -27,6 +27,9 @@ class LocalStreamProxy {
   /// 当前是否正通过本地并发代理提供媒体流。
   bool get active => false;
 
+  /// 当前生效的最大上游并发数（遇到 403/429 时会自动降档）。
+  int get effectiveConcurrency => 0;
+
   /// Web 端不做本地代理，直接返回原地址或已预解析的直链。
   Future<String> prepare(String sourceUrl, {String? resolvedUrl}) async =>
       resolvedUrl ?? sourceUrl;
