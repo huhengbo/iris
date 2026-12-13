@@ -25,6 +25,7 @@ import '../subtitles/subtitles_api.dart';
 import 'cast_page.dart';
 import 'network_guard.dart';
 import 'play_api.dart';
+import 'stream_proxy.dart';
 
 part 'player_args.dart';
 part 'player_controls.dart';
@@ -58,6 +59,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     configuration: PlayerConfiguration(
       bufferSize: _tv ? 32 * 1024 * 1024 : 128 * 1024 * 1024,
     ),
+  );
+
+  /// 本地 3 并发 Range 预取代理：突破 libmpv 单连接在网盘 CDN 上的速度上限
+  late final _streamProxy = LocalStreamProxy(
+    maxConcurrency: 3,
+    chunkSize: _tv ? 2 * 1024 * 1024 : 4 * 1024 * 1024,
+    prefetchChunks: _tv ? 3 : 5,
+    maxCachedChunks: _tv ? 8 : 12,
+    userAgent: _mpvUserAgent,
+    resolveDirectUrl: _resolveDirectUrlOrNull,
   );
 
   /// 电视的解码器和内存都吃紧：4K HEVC 走默认的「硬解后拷回 CPU 再用 GPU 渲染」会卡死，
@@ -125,7 +136,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   /// 播放信息浮层（Stats for Nerds）
   bool _showStats = false;
   Timer? _statsTimer;
+  Timer? _bufferingSpeedTimer;
   String _hwdec = '--';
+  double _downloadBytesPerSec = 0;
 
   /// 锁屏：控制层只剩锁，画面手势和返回键都不起作用，免得躺着看时误触
   bool _locked = false;
@@ -205,7 +218,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           unawaited(_report(event: 'paused'));
         }
       }),
-      stream.buffering.listen((v) => setState(() => _buffering = v)),
+      stream.buffering.listen((v) {
+        setState(() => _buffering = v);
+        _syncBufferingSpeedTimer();
+      }),
       stream.bufferingPercentage.listen(
         (v) => setState(() => _bufferingPercent = v),
       ),
@@ -259,6 +275,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _levelTimer?.cancel();
     _autoNextTimer?.cancel();
     _statsTimer?.cancel();
+    _bufferingSpeedTimer?.cancel();
+    unawaited(_streamProxy.close());
     // 亮度只在播放器里生效，出去就跟随系统
     if (_brightnessChanged) unawaited(PlayerLevels.resetBrightness());
     // 没走 _exit 就被移除时（如切换服务器）也存一次进度
@@ -345,8 +363,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _subtitlesLoaded = false;
     });
     await _tunePlayback();
-    final playUrl = await _resolveDirectUrl(_args.url);
+    final directUrl = await _resolveDirectUrl(_args.url);
     if (!mounted || _exiting) return;
+    final playUrl = await _streamProxy.prepare(
+      _args.url,
+      resolvedUrl: directUrl,
+    );
+    if (!mounted || _exiting) return;
+    _syncBufferingSpeedTimer();
     await _player.open(
       Media(
         playUrl,
@@ -355,6 +379,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       ),
     );
     if (_rate != 1) await _player.setRate(_rate);
+  }
+
+  /// 供本地多线程代理在直链过期时重新解析 302 跳转地址。
+  Future<String?> _resolveDirectUrlOrNull(String url) async {
+    final resolved = await _resolveDirectUrl(url);
+    return resolved == url ? null : resolved;
   }
 
   /// 预先用与 libmpv 相同的 UA 解析一次 302 跳转，拿到网盘直链直接交给 mpv：
@@ -402,6 +432,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _chaptersLoaded = false;
     _exiting = false;
     _nextEpisodeQueue = null;
+    unawaited(_streamProxy.reset());
     setState(() {
       _args = next;
       if (episodes != null) _episodes = episodes;
@@ -1339,10 +1370,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                     onVerticalDragEnd: _locked ? null : (_) => _onLevelEnd(),
                     onVerticalDragCancel: _locked ? null : _onLevelEnd,
                   ),
-                  // 缓冲时屏幕正中转圈并写缓冲到多少（照爆米花）
+                  // 缓冲时屏幕正中转圈并写缓冲百分比与实时网速（照爆米花）
                   _BufferingIndicator(
                     visible: _buffering && _error == null,
                     percent: _bufferingPercent,
+                    speedLabel: _downloadBytesPerSec > 0
+                        ? formatTransferSpeed(_downloadBytesPerSec)
+                        : null,
                   ),
                   _centerLabel(),
                   _controlsLayer(),
@@ -1423,6 +1457,51 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     await ref.read(playerPrefsProvider).writeStatsEnabled(enabled);
   }
 
+  void _syncBufferingSpeedTimer() {
+    if (_buffering && _error == null) {
+      _bufferingSpeedTimer ??= Timer.periodic(
+        const Duration(milliseconds: 500),
+        (_) {
+          if (!mounted || !_buffering) {
+            _bufferingSpeedTimer?.cancel();
+            _bufferingSpeedTimer = null;
+            return;
+          }
+          unawaited(_refreshSpeedOnly());
+        },
+      );
+      unawaited(_refreshSpeedOnly());
+    } else {
+      _bufferingSpeedTimer?.cancel();
+      _bufferingSpeedTimer = null;
+    }
+  }
+
+  Future<double> _readDownloadSpeed() async {
+    if (_streamProxy.active) {
+      return _streamProxy.bytesPerSecond;
+    }
+    final platform = _player.platform;
+    if (platform is NativePlayer) {
+      try {
+        final raw =
+            await (platform as dynamic).getProperty('cache-speed') as String?;
+        final parsed = raw == null ? null : double.tryParse(raw);
+        if (parsed != null && parsed >= 0) return parsed;
+      } on Object {
+        // 忽略读取失败
+      }
+    }
+    return 0;
+  }
+
+  Future<void> _refreshSpeedOnly() async {
+    final speed = await _readDownloadSpeed();
+    if (mounted && (speed - _downloadBytesPerSec).abs() > 1024) {
+      setState(() => _downloadBytesPerSec = speed);
+    }
+  }
+
   void _startStatsTimer() {
     _statsTimer?.cancel();
     unawaited(_refreshStats());
@@ -1432,6 +1511,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _refreshStats() async {
+    final speed = await _readDownloadSpeed();
     final platform = _player.platform;
     if (platform is NativePlayer) {
       try {
@@ -1439,14 +1519,17 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             await (platform as dynamic).getProperty('hwdec-current') as String?;
         final value = (raw == null || raw.isEmpty || raw == 'no') ? '软解' : raw;
         if (mounted) {
-          setState(() => _hwdec = value);
+          setState(() {
+            _hwdec = value;
+            _downloadBytesPerSec = speed;
+          });
           return;
         }
       } on Object {
         // 读取失败安全降级
       }
     }
-    if (mounted) setState(() {});
+    if (mounted) setState(() => _downloadBytesPerSec = speed);
   }
 
   PlayerStatsInfo _buildStatsInfo() {
@@ -1501,6 +1584,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       hwdec: _hwdec,
       rate: _rate,
       bufferAhead: bufferAhead,
+      speed: formatTransferSpeed(_downloadBytesPerSec),
     );
   }
 

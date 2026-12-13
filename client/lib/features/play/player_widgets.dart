@@ -42,14 +42,35 @@ class _Scrim extends StatelessWidget {
   }
 }
 
+/// 格式化实时下载速率（字节/秒）。
+String formatTransferSpeed(double bytesPerSecond) {
+  if (!bytesPerSecond.isFinite || bytesPerSecond <= 0) return '--';
+  const kb = 1024.0;
+  const mb = 1024.0 * 1024.0;
+  if (bytesPerSecond >= mb) {
+    return '${(bytesPerSecond / mb).toStringAsFixed(1)} MB/s';
+  }
+  if (bytesPerSecond >= kb) {
+    return '${(bytesPerSecond / kb).toStringAsFixed(0)} KB/s';
+  }
+  return '${bytesPerSecond.round()} B/s';
+}
+
 /// 缓冲时屏幕正中的圈和百分比，带暗色圆底保障亮画面下的对比度。
 class _BufferingIndicator extends StatelessWidget {
-  const _BufferingIndicator({required this.visible, required this.percent});
+  const _BufferingIndicator({
+    required this.visible,
+    required this.percent,
+    this.speedLabel,
+  });
 
   final bool visible;
 
   /// 0–100
   final double percent;
+
+  /// 实时拉流速度（如 `24.6 MB/s`），为 null 时不显示
+  final String? speedLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -60,27 +81,59 @@ class _BufferingIndicator extends StatelessWidget {
           switchInCurve: Motion.emphasized,
           switchOutCurve: Motion.emphasized,
           child: visible
-              ? DecoratedBox(
+              ? Column(
                   key: const ValueKey(true),
-                  decoration: const BoxDecoration(
-                    color: CinemaColors.scrim,
-                    shape: BoxShape.circle,
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.all(10),
-                    child: SizedBox.square(
-                      dimension: 52,
-                      child: Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          const SizedBox.expand(
-                            child: CircularProgressIndicator(
-                              strokeWidth: 3,
-                              color: CinemaColors.amber,
-                            ),
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    DecoratedBox(
+                      decoration: const BoxDecoration(
+                        color: CinemaColors.scrim,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: SizedBox.square(
+                          dimension: 52,
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              const SizedBox.expand(
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 3,
+                                  color: CinemaColors.amber,
+                                ),
+                              ),
+                              Text(
+                                '${percent.clamp(0, 100).round()}%',
+                                style: Theme.of(context).textTheme.labelSmall!
+                                    .copyWith(
+                                      color: CinemaColors.text0,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                              ),
+                            ],
                           ),
-                          Text(
-                            '${percent.clamp(0, 100).round()}%',
+                        ),
+                      ),
+                    ),
+                    if (speedLabel case final label?) ...[
+                      const SizedBox(height: 8),
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: CinemaColors.scrim,
+                          borderRadius: BorderRadius.circular(
+                            CinemaRadius.pill,
+                          ),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 3,
+                          ),
+                          child: Text(
+                            label,
                             style: Theme.of(context).textTheme.labelSmall!
                                 .copyWith(
                                   color: CinemaColors.text0,
@@ -89,10 +142,10 @@ class _BufferingIndicator extends StatelessWidget {
                                   ],
                                 ),
                           ),
-                        ],
+                        ),
                       ),
-                    ),
-                  ),
+                    ],
+                  ],
                 )
               : const SizedBox.shrink(key: ValueKey(false)),
         ),
@@ -442,6 +495,7 @@ class PlayerStatsInfo {
     required this.hwdec,
     required this.rate,
     required this.bufferAhead,
+    this.speed = '--',
   });
 
   final String resolution;
@@ -450,6 +504,7 @@ class PlayerStatsInfo {
   final String hwdec;
   final double rate;
   final Duration bufferAhead;
+  final String speed;
 }
 
 /// 画面左上角的紧凑半透明播放信息浮层，不拦截任何手势与点击。
@@ -504,6 +559,7 @@ class PlayerStatsOverlay extends StatelessWidget {
             row('硬解', stats.hwdec),
             row('倍速', '${_rateLabel(stats.rate)}×'),
             row('缓冲', '${stats.bufferAhead.inSeconds} 秒'),
+            row('速度', stats.speed),
           ],
         ),
       ),
