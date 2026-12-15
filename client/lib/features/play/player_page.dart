@@ -25,7 +25,6 @@ import '../subtitles/subtitles_api.dart';
 import 'cast_page.dart';
 import 'network_guard.dart';
 import 'play_api.dart';
-import 'stream_proxy.dart';
 
 part 'player_args.dart';
 part 'player_controls.dart';
@@ -49,26 +48,14 @@ class PlayerPage extends ConsumerStatefulWidget {
 
 class _PlayerPageState extends ConsumerState<PlayerPage>
     with WidgetsBindingObserver {
-  static const _mpvUserAgent = 'libmpv';
-
   late PlayerArgs _args = widget.args;
   late final bool _tv = ref.read(televisionProvider);
 
-  /// 手机端给 128MB 缓冲（TV 内存受限维持 32MB），让已缓冲范围内的进度拖动 0ms 命中内存
+  /// 手机端给 64MB 缓冲（TV 内存受限维持 32MB），平衡拖动命中与内存占用
   late final _player = Player(
     configuration: PlayerConfiguration(
-      bufferSize: _tv ? 32 * 1024 * 1024 : 128 * 1024 * 1024,
+      bufferSize: _tv ? 32 * 1024 * 1024 : 64 * 1024 * 1024,
     ),
-  );
-
-  /// 本地 3 并发 Range 预取代理：突破 libmpv 单连接在网盘 CDN 上的速度上限
-  late final _streamProxy = LocalStreamProxy(
-    maxConcurrency: 3,
-    chunkSize: _tv ? 4 * 1024 * 1024 : 8 * 1024 * 1024,
-    prefetchChunks: _tv ? 3 : 4,
-    maxCachedChunks: _tv ? 6 : 8,
-    userAgent: _mpvUserAgent,
-    resolveDirectUrl: _resolveDirectUrlOrNull,
   );
 
   /// 电视的解码器和内存都吃紧：4K HEVC 走默认的「硬解后拷回 CPU 再用 GPU 渲染」会卡死，
@@ -276,7 +263,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _autoNextTimer?.cancel();
     _statsTimer?.cancel();
     _bufferingSpeedTimer?.cancel();
-    unawaited(_streamProxy.close());
     // 亮度只在播放器里生效，出去就跟随系统
     if (_brightnessChanged) unawaited(PlayerLevels.resetBrightness());
     // 没走 _exit 就被移除时（如切换服务器）也存一次进度
@@ -363,60 +349,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _subtitlesLoaded = false;
     });
     await _tunePlayback();
-    final directUrl = await _resolveDirectUrl(_args.url);
-    if (!mounted || _exiting) return;
-    final playUrl = await _streamProxy.prepare(
-      _args.url,
-      resolvedUrl: directUrl,
-    );
-    if (!mounted || _exiting) return;
     _syncBufferingSpeedTimer();
-    await _player.open(
-      Media(
-        playUrl,
-        start: start,
-        httpHeaders: const {'User-Agent': _mpvUserAgent},
-      ),
-    );
+    await _player.open(Media(_args.url, start: start));
     if (_rate != 1) await _player.setRate(_rate);
-  }
-
-  /// 供本地多线程代理在直链过期时重新解析 302 跳转地址。
-  Future<String?> _resolveDirectUrlOrNull(String url) async {
-    final resolved = await _resolveDirectUrl(url);
-    return resolved == url ? null : resolved;
-  }
-
-  /// 预先用与 libmpv 相同的 UA 解析一次 302 跳转，拿到网盘直链直接交给 mpv：
-  /// 避免 FFmpeg 每次大跨度 seek 重连时重复回源站走 TLS + 302，同时配合
-  /// multiple_requests=1 复用 CDN 的 Keep-Alive 连接。失败时退回原地址。
-  Future<String> _resolveDirectUrl(String url) async {
-    if (kIsWeb) return url;
-    final uri = Uri.tryParse(url);
-    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
-      return url;
-    }
-    try {
-      final response = await _dio.headUri<void>(
-        uri,
-        options: Options(
-          followRedirects: false,
-          validateStatus: (_) => true,
-          receiveTimeout: const Duration(seconds: 5),
-          headers: const {'User-Agent': _mpvUserAgent},
-        ),
-      );
-      final status = response.statusCode ?? 0;
-      if (status >= 300 && status < 400) {
-        final location = response.headers.value('location');
-        if (location != null && location.isNotEmpty) {
-          return uri.resolve(location).toString();
-        }
-      }
-    } on Object {
-      // 预解析失败不影响播放，交给 mpv 自行请求原地址
-    }
-    return url;
   }
 
   /// 就地切换媒体源（切集、播放列表连播），保留倍速、画面比例、屏幕方向和现有 mpv 实例。
@@ -432,7 +367,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _chaptersLoaded = false;
     _exiting = false;
     _nextEpisodeQueue = null;
-    unawaited(_streamProxy.reset());
     setState(() {
       _args = next;
       if (episodes != null) _episodes = episodes;
@@ -486,11 +420,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
   }
 
-  /// 针对网盘直链优化 mpv 的跳转、缓存与 HTTP 连接复用：
+  /// 针对网络流直连配置稳妥的 mpv 跳转、缓冲与断线重连参数：
   /// - hr-seek=no：直接落关键帧，避免下载并解码上一关键帧到目标之间的全部数据；
-  /// - demuxer-max-bytes / back-bytes + readahead：加大前/后向内存缓存，小幅拖动 0ms 命中；
-  /// - stream-lavf-o multiple_requests=1：Range seek 复用同一条 TCP/TLS 连接，不反复握手；
-  /// - cache-pause-wait=0.5：有足够数据即恢复出画，减少「加载中」停留。
+  /// - demuxer-max-bytes / back-bytes：适度前/后向内存缓存，兼顾拖动命中与内存占用；
+  /// - stream-lavf-o reconnect*：网络抖动时自动重连，不启用可能与 CDN 冲突的复用选项。
   Future<void> _tunePlayback() async {
     final platform = _player.platform;
     if (platform is! NativePlayer) return;
@@ -498,16 +431,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       'hr-seek': 'no',
       'hr-seek-framedrop': 'yes',
       'cache': 'yes',
-      'cache-secs': _tv ? '30' : '120',
-      'demuxer-readahead-secs': _tv ? '20' : '60',
-      'demuxer-max-bytes': _tv ? '32MiB' : '128MiB',
-      'demuxer-max-back-bytes': _tv ? '16MiB' : '64MiB',
-      'cache-pause-wait': '0.5',
-      'vd-lavc-fast': 'yes',
-      'user-agent': _mpvUserAgent,
+      'demuxer-max-bytes': _tv ? '32MiB' : '64MiB',
+      'demuxer-max-back-bytes': _tv ? '16MiB' : '32MiB',
       'stream-lavf-o':
           'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,'
-          'reconnect_delay_max=2,multiple_requests=1',
+          'reconnect_delay_max=2',
     };
     for (final entry in props.entries) {
       try {
@@ -1478,9 +1406,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   Future<double> _readDownloadSpeed() async {
-    if (_streamProxy.active) {
-      return _streamProxy.bytesPerSecond;
-    }
     final platform = _player.platform;
     if (platform is NativePlayer) {
       try {
@@ -1577,10 +1502,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final bufferAhead = _buffer > _position
         ? _buffer - _position
         : Duration.zero;
-    final speedText = formatTransferSpeed(_downloadBytesPerSec);
-    final modeTag = _streamProxy.active
-        ? '${_streamProxy.effectiveConcurrency}路'
-        : '直连';
     return PlayerStatsInfo(
       resolution: resolution,
       videoCodec: videoCodec,
@@ -1588,7 +1509,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       hwdec: _hwdec,
       rate: _rate,
       bufferAhead: bufferAhead,
-      speed: '$speedText · $modeTag',
+      speed: formatTransferSpeed(_downloadBytesPerSec),
     );
   }
 
