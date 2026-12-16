@@ -29,6 +29,7 @@ from iris_source_115.errors import (
     FileGone,
     LifeApiRejected,
     RateLimited,
+    SecurityVerificationRequired,
 )
 from iris_source_115.gateway import (
     LIFE_EVENT_LIMIT,
@@ -53,6 +54,8 @@ _HTTP: dict[str, Any] = {"timeout": 30, "retries": False}
 _QR_STATUS_HTTP: dict[str, Any] = {"timeout": 45, "retries": False}
 # 刚复制出来的文件还没处理完时，取直链返回这个错误（参考 p115strmhelper 的多端播放）
 _COPY_NOT_READY = "文件上传不完整"
+# 115 安全密钥校验错误码：230012（请先验证安全密钥）、320001（安全密钥不正确）
+_SECURITY_KEY_ERRNOS = frozenset({230012, 320001})
 # 列目录用大分页减少请求次数（ADR 0007），1150 是实际验证过 115 能接受的值
 FS_PAGE_SIZE = 1150
 
@@ -439,8 +442,43 @@ def _error_text(exc: BaseException) -> str:
     """p115client 把 115 的错误响应放在异常参数里，取出其中的错误说明。"""
     for arg in exc.args:
         if isinstance(arg, dict):
-            return str(arg.get("error") or arg.get("message") or "")
+            return str(
+                arg.get("error")
+                or arg.get("message")
+                or arg.get("msg")
+                or arg.get("error_msg")
+                or ""
+            )
     return ""
+
+
+def _error_code(exc: BaseException) -> int | None:
+    """从 p115client 的错误响应里提取脱敏后的数字错误码（errno/errNo 等）。"""
+    for arg in exc.args:
+        if not isinstance(arg, dict):
+            continue
+        for key in ("errno", "errNo", "errcode", "errCode", "code", "msg_code"):
+            value = arg.get(key)
+            if isinstance(value, bool) or value is None:
+                continue
+            if isinstance(value, int):
+                return value
+            if isinstance(value, str) and value.lstrip("-").isdigit():
+                return int(value)
+    return None
+
+
+def _security_verification_error(
+    code: int | None, text: str
+) -> SecurityVerificationRequired | None:
+    """识别 115 未被 p115client 归类为认证错误的安全密钥/安全校验拦截。"""
+    if code in _SECURITY_KEY_ERRNOS or "安全密钥" in text:
+        return SecurityVerificationRequired(
+            "115 要求验证安全密钥，请在 115 App 或网页端完成验证后重试"
+        )
+    if "安全验证" in text or "请验证账号" in text:
+        return SecurityVerificationRequired("115 要求完成安全验证，请在 115 App 或网页端验证后重试")
+    return None
 
 
 def _cookie_text(cookie: Any) -> str:
@@ -468,7 +506,22 @@ def _translate_errors() -> Iterator[None]:
     except P115AuthenticationError as exc:
         logger.warning("115 rejected the credential: %s", type(exc).__name__)
         raise CredentialInvalid() from exc
-    except (P115OSError, Urllib3HTTPError, ConnectionError, TimeoutError) as exc:
-        # 只记录异常类型：p115client 的异常消息里带完整响应，不能保证不含敏感信息
+    except P115OSError as exc:
+        code = _error_code(exc)
+        security_error = _security_verification_error(code, _error_text(exc))
+        if security_error is not None:
+            logger.warning(
+                "115 security verification required: %s (errno=%s)",
+                type(exc).__name__,
+                code,
+            )
+            raise security_error from exc
+        # 只记录异常类型和数字错误码：p115client 的异常消息里带完整响应，不能保证不含敏感信息
+        if code is not None:
+            logger.warning("115 request failed: %s (errno=%s)", type(exc).__name__, code)
+        else:
+            logger.warning("115 request failed: %s", type(exc).__name__)
+        raise Cloud115Unavailable() from exc
+    except (Urllib3HTTPError, ConnectionError, TimeoutError) as exc:
         logger.warning("115 request failed: %s", type(exc).__name__)
         raise Cloud115Unavailable() from exc

@@ -109,6 +109,15 @@ class CopyNotReady(Cloud115Unavailable):
         super().__init__("115 上的副本还没有准备好")
 
 
+class SecurityVerificationRequired(Cloud115Unavailable):
+    """115 要求验证安全密钥或完成安全校验；验证完成后原凭据即可恢复，不标记凭据失效。"""
+
+    def __init__(
+        self, message: str = "115 要求验证安全密钥，请在 115 App 或网页端完成验证后重试"
+    ) -> None:
+        super().__init__(message)
+
+
 class LifeApiRejected(Cloud115Unavailable):
     """App 版生活事件接口返回 405。
 
