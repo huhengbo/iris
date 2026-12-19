@@ -3,7 +3,7 @@
 
   version.py check [tag]   校验 backend/pyproject.toml、client/pubspec.yaml（以及给定的 tag）与 VERSION 一致
   version.py code          打印 Android versionCode：major*10000 + minor*100 + patch
-  version.py notes         从 CHANGELOG.md 取当前版本的章节，加上镜像和 APK 的升级说明，输出到标准输出
+  version.py notes [--server-only]  从 CHANGELOG.md 取当前版本的章节，加上镜像和（可选）APK 的升级说明，输出到标准输出
   version.py manifest <apk目录>  为目录下的 app-<abi>-release.apk 生成 update.json，输出到标准输出
 """
 
@@ -64,9 +64,14 @@ def changelog_body(version: str) -> str:
     return match.group(1).strip()
 
 
-def notes() -> str:
+def notes(*, server_only: bool = False) -> str:
     version = current()
     major, minor, _ = version.split(".")
+    client_line = (
+        "- Android / Android TV：本次发布仅包含服务端更新，客户端无需升级。"
+        if server_only
+        else "- Android / Android TV：下载本页的 APK，按设备架构选 `arm64-v8a`（多数手机和电视盒子）、`armeabi-v7a`（老设备）或 `x86_64`（模拟器）。"
+    )
     return f"""> 本发布说明由 `CHANGELOG.md` 的 `{version}` 版本章节自动生成。
 
 {changelog_body(version)}
@@ -74,7 +79,7 @@ def notes() -> str:
 ### 📦 获取
 
 - 镜像：`{IMAGE}:{version}`，同时更新 `{major}.{minor}` 和 `latest`，支持 `linux/amd64` / `linux/arm64`。
-- Android / Android TV：下载本页的 APK，按设备架构选 `arm64-v8a`（多数手机和电视盒子）、`armeabi-v7a`（老设备）或 `x86_64`（模拟器）。
+{client_line}
 """
 
 
@@ -129,7 +134,7 @@ def main() -> None:
     elif command == "code":
         print(version_code(current()))
     elif command == "notes":
-        print(notes())
+        print(notes(server_only="--server-only" in sys.argv[2:]))
     elif command == "manifest":
         if len(sys.argv) < 3:
             sys.exit("用法：version.py manifest <apk目录>")

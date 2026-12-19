@@ -5,6 +5,33 @@ on:
     tags: ["v*"]
 
 jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      build_apk: ${{ steps.diff.outputs.build_apk }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        name: Detect client changes
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          if [ -z "$PREV_TAG" ]; then
+            echo "未找到上一个 v* 标签，默认构建 APK"
+            echo "build_apk=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "$PREV_TAG" HEAD -- client/ ':!client/pubspec.yaml')
+          if [ -n "$CHANGED" ]; then
+            echo "检测到客户端变更（相对 $PREV_TAG）："
+            echo "$CHANGED"
+            echo "build_apk=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "相对 $PREV_TAG 无客户端代码变更，跳过 APK 构建"
+            echo "build_apk=false" >> "$GITHUB_OUTPUT"
+          fi
+
   image:
     runs-on: ubuntu-latest
     permissions:
@@ -41,6 +68,8 @@ jobs:
           cache-to: type=gha,mode=max
 
   apk:
+    needs: detect
+    if: needs.detect.outputs.build_apk == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -98,3 +127,23 @@ jobs:
             --notes-file release-notes.md \
             client/build/app/outputs/flutter-apk/app-*-release.apk \
             update.json
+
+  release-server-only:
+    needs: [detect, image]
+    if: needs.detect.outputs.build_apk == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Publish server-only release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          uv run --python 3.13 scripts/version.py notes --server-only > release-notes.md
+          # --latest=false 保持 releases/latest 指向最新一版含 APK 与 update.json 的 Release，避免移动端误弹升级或 404
+          gh release create "$GITHUB_REF_NAME" \
+            --title "光圈 $GITHUB_REF_NAME" \
+            --notes-file release-notes.md \
+            --latest=false
