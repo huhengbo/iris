@@ -63,7 +63,7 @@ METHOD_TIMEOUTS: dict[str, float] = {
     "provider.unavailable_reason": 5.0,
     "metadata.search": 15.0,
     "metadata.find": 15.0,
-    "metadata.details": 15.0,
+    "metadata.details": 30.0,
     "metadata.season": 15.0,
     "metadata.page_url": 5.0,
     "metadata.person": 15.0,

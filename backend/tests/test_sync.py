@@ -726,3 +726,79 @@ def test_iso_time_ignores_missing_source_times() -> None:
     assert iso_time(0) is None
     assert iso_time(1577934245) == "2020-01-02T03:04:05+00:00"
     assert epoch_time(iso_time(1577934245)) == 1577934245
+
+
+def test_metadata_details_rpc_timeout_is_relaxed() -> None:
+    from app.plugins.rpc import METHOD_TIMEOUTS
+
+    assert METHOD_TIMEOUTS["metadata.details"] == 30.0
+
+
+def test_single_work_metadata_timeout_does_not_block_remaining_works(
+    client: TestClient,
+    admin: dict[str, str],
+    movies: dict[str, Any],
+    cloud115: FakeCloud115,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from iris_plugin_sdk import MetadataUnavailable
+
+    from app.sync.run import SyncRun
+
+    cloud115.add_file(cloud115.make_path("影视/电影/毒丸片 (2024)"), "毒丸片.mkv")
+    cloud115.add_file(cloud115.make_path("影视/电影/正常片A (2024)"), "正常片A.mkv")
+    cloud115.add_file(cloud115.make_path("影视/电影/正常片B (2024)"), "正常片B.mkv")
+
+    matcher = client.app.state.container.metadata.matcher  # type: ignore[attr-defined]
+    attempted: list[str] = []
+
+    def fake_match(work: Any, priority: Any) -> str:
+        attempted.append(work.title)
+        if len(attempted) == 1:
+            raise MetadataUnavailable("MetaTube：插件响应超时：metadata.details")
+        return "matched"
+
+    monkeypatch.setattr(SyncRun, "_blocked_providers", lambda self, ids: {})
+    monkeypatch.setattr(matcher, "match", fake_match)
+
+    body = sync(client, admin)
+
+    assert body["status"] == "succeeded"
+    assert len(attempted) >= 3
+    assert body["stats"]["matched"] == len(attempted) - 1
+    assert any("跳过作品" in p and "插件响应超时" in p for p in body["stats"]["problems"])
+    assert not any("匹配中止" in p for p in body["stats"]["problems"])
+
+
+def test_consecutive_metadata_unavailable_aborts_matching_after_threshold(
+    client: TestClient,
+    admin: dict[str, str],
+    movies: dict[str, Any],
+    cloud115: FakeCloud115,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from iris_plugin_sdk import MetadataUnavailable
+
+    from app.sync.run import MAX_CONSECUTIVE_PROVIDER_FAILURES, SyncRun
+
+    cloud115.add_file(cloud115.make_path("影视/电影/失败片1 (2024)"), "失败片1.mkv")
+    cloud115.add_file(cloud115.make_path("影视/电影/失败片2 (2024)"), "失败片2.mkv")
+    cloud115.add_file(cloud115.make_path("影视/电影/失败片3 (2024)"), "失败片3.mkv")
+    cloud115.add_file(cloud115.make_path("影视/电影/失败片4 (2024)"), "失败片4.mkv")
+
+    matcher = client.app.state.container.metadata.matcher  # type: ignore[attr-defined]
+    attempted: list[str] = []
+
+    def always_fail(work: Any, priority: Any) -> str:
+        attempted.append(work.title)
+        raise MetadataUnavailable("MetaTube：插件响应超时：metadata.details")
+
+    monkeypatch.setattr(SyncRun, "_blocked_providers", lambda self, ids: {})
+    monkeypatch.setattr(matcher, "match", always_fail)
+
+    body = sync(client, admin)
+
+    assert body["status"] == "succeeded"
+    assert len(attempted) == MAX_CONSECUTIVE_PROVIDER_FAILURES
+    assert body["stats"]["matched"] == 0
+    assert any("匹配中止" in p for p in body["stats"]["problems"])

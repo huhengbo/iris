@@ -346,7 +346,7 @@ provider 前把它放进插件端的 contextvar，插件用 `iris_plugin_sdk.cur
 |---|---|---|---|
 | `metadata.search` | `{"request": MetadataSearchRequest}` | `MetadataCandidate[]` | 15 秒 |
 | `metadata.find` | `{"kind": "movie"\|"series", "scheme": "tmdb"\|"imdb", "value": "..."}` | `string \| null` | 15 秒 |
-| `metadata.details` | `{"remote_id": "...", "kind": "movie"\|"series"}` | `MetadataRecord` | 15 秒 |
+| `metadata.details` | `{"remote_id": "...", "kind": "movie"\|"series"}` | `MetadataRecord` | 30 秒 |
 | `metadata.season` | `{"remote_id": "...", "number": 1}` | `MetadataSeason` | 15 秒 |
 | `metadata.page_url` | `{"kind": "...", "remote_id": "..."}` | `string \| null` | 5 秒 |
 | `metadata.person` | `{"remote_id": "..."}` | `MetadataPerson` | 15 秒 |

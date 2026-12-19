@@ -43,6 +43,8 @@ from app.sync.targets import DirTarget, LibraryDir, SourceDir
 logger = logging.getLogger(__name__)
 
 Sleeper = Callable[[float], None]
+# 单个元数据插件连续失败达到此次数才中止本轮匹配，避免单部作品超时阻塞整个队列
+MAX_CONSECUTIVE_PROVIDER_FAILURES = 3
 
 
 def _relative_dir(root: str | None, listing: ResourceListing) -> str | None:
@@ -582,6 +584,7 @@ class SyncRun:
             waiting = sum(1 for w in works if provider_of[w.library_id] == provider_id)
             self.stats.problem(f"{reason}，{waiting} 部作品等待匹配，处理后再同步", count=0)
         works = [work for work in works if provider_of[work.library_id] not in blocked]
+        consecutive_failures: dict[str, int] = {}
         for index, work in enumerate(works):
             self._progress("matching", index, len(works))
             provider_id = provider_of[work.library_id]
@@ -590,10 +593,20 @@ class SyncRun:
             try:
                 outcome = matcher.match(work, Priority.BACKGROUND)
             except MetadataUnavailable as exc:
-                blocked[provider_id] = exc.message
-                left = sum(1 for w in works[index:] if provider_of[w.library_id] == provider_id)
-                self.stats.problem(f"匹配中止：{exc.message}，{left} 部作品下次同步再匹配", count=0)
+                failures = consecutive_failures.get(provider_id, 0) + 1
+                consecutive_failures[provider_id] = failures
+                if failures >= MAX_CONSECUTIVE_PROVIDER_FAILURES:
+                    blocked[provider_id] = exc.message
+                    left = sum(1 for w in works[index:] if provider_of[w.library_id] == provider_id)
+                    self.stats.problem(
+                        f"匹配中止：{exc.message}，{left} 部作品下次同步再匹配", count=0
+                    )
+                else:
+                    self.stats.problem(
+                        f"跳过作品「{work.title}」：{exc.message}，下次同步再匹配", count=0
+                    )
                 continue
+            consecutive_failures[provider_id] = 0
             if outcome == "matched":
                 self.stats.matched += 1
             else:
